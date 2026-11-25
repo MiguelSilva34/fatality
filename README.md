@@ -54,6 +54,7 @@ A frame spends about 80 ms preparing (about 40 ms of it copying memory), about 4
 - **Profile screen blocking the start.** The launcher presses A by itself during the first minute, even when the window is not focused.
 - **Speed settings** measured and enabled by default in the launcher.
 - **Faster GPU result fetch.** The pieces of game buffers the GPU may have changed are copied to PC memory in the same submission as their compare, so the copy-back thread no longer waits about 80 ms per frame for a separate fetch.
+- **Regular stutter removed.** One frame in 60 took about 300 ms instead of 140: the memory sweep (`FATALITY_VIEW_SWEEP`) put all its pages on the same frame after its first pass. Each page now has its own turn in the cycle; the same amount is copied, spread over every frame. Same scene, 3 x 60 s: 99th-percentile frame time 330-340 ms -> 170-188 ms, 1% low 2.7-2.9 -> 5.1-5.7 FPS, average 7.0 -> 7.3 FPS.
 - **Indirect draws in windows.** The game draws thousands of meshes per frame, one indirect record each. Each record was checked by its own GPU pass between two full GPU waits; records are now checked 16 to 64 at a time. The GPU time per frame dropped from about 80 to about 45 ms (checked over 1.2 million draws: identical records once the game is running).
 - The window title reads "Grand Theft Auto VI (xx FPS)".
 

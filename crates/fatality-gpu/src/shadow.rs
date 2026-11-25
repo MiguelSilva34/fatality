@@ -1709,12 +1709,8 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
-            // Staggered: the pages of a buffer do not all come due at once.
-            swept: Mutex::new(
-                (0..pages)
-                    .map(|i| (start / PAGE as u64 + i) % sweep_frames().max(1))
-                    .collect(),
-            ),
+            // Never swept: due at their first turn (`slot_frame`).
+            swept: Mutex::new(vec![0; pages as usize]),
             view: std::sync::atomic::AtomicBool::new(false),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -2441,6 +2437,15 @@ impl Shadow {
     /// `FATALITY_VIEW_SWEEP=<frames>` (off by default: it cost 10-15 % of the
     /// frame rate, 10-70 MB a frame, and the cell's walls already draw
     /// with `FATALITY_CUT_WRITES=1`; 60 is a sensible value to try).
+    ///
+    /// Each page has its own frame in the cycle (its number modulo the
+    /// cycle), and is due once a cycle, at the first refresh on or after
+    /// that frame: the pages of a range come due a few at a time. They
+    /// were due `every` frames after their last copy, which put every page
+    /// of a range on the same frame from its first sweep on (the first
+    /// refresh after the cycle's first frames finds them all due): in the
+    /// world, some 200 MB copied on one frame in sixty, a frame of 275-350
+    /// ms between frames of 140 ms (frames 21, 81, 141... of each run).
     fn sweep(&self, from: usize, to: usize) {
         let every = sweep_frames();
         if every == 0 || from >= to {
@@ -2452,7 +2457,7 @@ impl Shadow {
         let mut due = Vec::new();
         for page in from / PAGE..=(to - 1) / PAGE {
             let Some(at) = swept.get_mut(page - base) else { continue };
-            if frame.saturating_sub(*at) >= every {
+            if *at < slot_frame(frame, page as u64, every) {
                 *at = frame;
                 due.push(page - base);
             }
@@ -3246,6 +3251,49 @@ pub(crate) fn near(va: u64) -> String {
 
 /// Frames between two copies of a page of view memory whatever its guards
 /// say ([`Shadow::sweep`]): `FATALITY_VIEW_SWEEP`, 0 (never) by default.
+/// The last frame, at or before `frame`, of `page`'s turn in a cycle of
+/// `every` frames ([`Shadow::sweep`]): the frames whose number is the
+/// page's number modulo `every`. 0 before the page's first turn.
+fn slot_frame(frame: u64, page: u64, every: u64) -> u64 {
+    let back = (frame % every + every - page % every) % every;
+    frame.checked_sub(back).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::slot_frame;
+
+    /// The rule of `Shadow::sweep`, for a range refreshed every frame from
+    /// a late frame on: after the first refresh (every page due), each page
+    /// is due once a cycle, and each frame takes a cycle's share of them.
+    #[test]
+    fn pages_come_due_a_few_a_frame_once_a_cycle() {
+        let (every, pages) = (60u64, 600u64);
+        let mut at = vec![0u64; pages as usize];
+        let mut per_frame = Vec::new();
+        for frame in 3_000..3_000 + 4 * every {
+            let mut due = 0;
+            for page in 0..pages {
+                if at[page as usize] < slot_frame(frame, 7 + page, every) {
+                    at[page as usize] = frame;
+                    due += 1;
+                }
+            }
+            per_frame.push(due);
+        }
+        assert_eq!(per_frame[0], pages);
+        assert!(per_frame[1..].iter().all(|&due| due == pages / every), "{per_frame:?}");
+    }
+
+    #[test]
+    fn a_page_turn_is_at_or_before_the_frame() {
+        assert_eq!(slot_frame(0, 5, 60), 0);
+        assert_eq!(slot_frame(65, 5, 60), 65);
+        assert_eq!(slot_frame(64, 5, 60), 5);
+        assert_eq!(slot_frame(124, 65, 60), 65);
+    }
+}
+
 fn sweep_frames() -> u64 {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
