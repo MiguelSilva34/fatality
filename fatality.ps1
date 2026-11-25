@@ -1,0 +1,71 @@
+# Fatality: runs GTA VI (Xbox Series version) on PC with the settings
+# measured as the best.
+#
+#   powershell -ExecutionPolicy Bypass -File fatality.ps1 -Game "D:\GTA6"
+#
+# -Game     the game folder (the one with game_scarlett_master.exe)
+# -Data     saves and settings (default: .\run\data)
+# -Cache    shader and pipeline cache (default: .\run\cache)
+# -Slow     without the speed settings
+# -NoAutoA  do not press A by itself on the profile screen
+#
+# First run: a few minutes of black screen while shaders are prepared;
+# later runs reuse the cache. The log goes to .\run\fatality-<time>.log.
+param(
+    [Parameter(Mandatory = $true)][string]$Game,
+    [string]$Data = "$PSScriptRoot\run\data",
+    [string]$Cache = "$PSScriptRoot\run\cache",
+    [switch]$Slow,
+    [switch]$NoAutoA
+)
+
+$exe = "$PSScriptRoot\target\diag\fatality.exe"
+if (-not (Test-Path $exe)) {
+    "Binary not found: $exe"
+    "Build it first: cargo build --profile diag -p fatality --features diagnostics"
+    exit 1
+}
+if (-not (Test-Path "$Game\game_scarlett_master.exe")) {
+    "game_scarlett_master.exe not found in $Game"
+    exit 1
+}
+
+Get-ChildItem Env: | Where-Object { $_.Name -like 'FATALITY_*' } |
+    ForEach-Object { Remove-Item "Env:$($_.Name)" }
+
+$run = "$PSScriptRoot\run"
+foreach ($d in $run, $Data, $Cache) { New-Item -ItemType Directory -Force $d | Out-Null }
+$env:FATALITY_GAME_DIR   = $Game
+$env:FATALITY_DATA_DIR   = $Data
+$env:FATALITY_CACHE_DIR  = $Cache
+$env:FATALITY_TARGET_FPS = '60'
+
+# End-of-pass values are written when the GPU has really reached that point,
+# as on the console, not when the whole list has run: the pass that reads
+# the depth pyramid waits for the right value. Without it the cell's walls
+# and ceiling were missing in most runs; with it the room was whole in 3 runs
+# out of 3, at the same frame rate.
+$env:FATALITY_CUT_WRITES = '1'
+
+if (-not $NoAutoA) {
+    # Passes the "PROFILE SELECTOR / PLAYER" screen (A = Enter), even when
+    # the window is not focused.
+    $env:FATALITY_KEYS = '10:Enter,14:Enter,18:Enter,22:Enter,26:Enter,30:Enter,40:Enter,50:Enter,60:Enter'
+}
+
+if (-not $Slow) {
+    # The CPU prepares the next frame while the GPU finishes the previous
+    # one; game buffers live in video memory; results are copied back on
+    # several cores. RTX 5080: 2.6 FPS without, 5.0-5.8 with.
+    $env:FATALITY_RELAY = '2'
+    $env:FATALITY_WIDE_BACK = '1'
+    $env:FATALITY_CARD_BUFFERS_MIN_MB = '1'
+    $env:FATALITY_CARD_BUFFERS_MB = '2048'
+}
+
+$log = "$run\fatality-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+"Log: $log.log"
+Start-Process -Wait -NoNewWindow -WorkingDirectory $run -FilePath $exe `
+    -ArgumentList 'run', "$Game\game_scarlett_master.exe", '--execute', '--console', 'series-x' `
+    -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.log"
+"Done. Log: $log.log"

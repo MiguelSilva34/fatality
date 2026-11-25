@@ -1,0 +1,109 @@
+<h1 align="center">Fatality</h1>
+
+<p align="center"><b>Grand Theft Auto VI (Xbox Series version) running natively on Windows PC</b><br>
+from your own copy of the game.</p>
+
+<p align="center"><a href="https://discord.gg/projectfinality">Discord</a></p>
+
+---
+
+> **No game files are included.** Fatality runs the game's code on your PC from files you own. It is not affiliated with or endorsed by Rockstar Games or Take-Two Interactive.
+
+## Gallery
+
+<p align="center">
+<img src="docs/media/04-guard-objective.jpg" width="49%"> <img src="docs/media/06-corridor-guard.jpg" width="49%">
+<img src="docs/media/05-cell.jpg" width="49%"> <img src="docs/media/03-cutscene-subtitles.jpg" width="49%">
+<img src="docs/media/01-intro-jungle.jpg" width="49%"> <img src="docs/media/02-intro-flamingos.jpg" width="49%">
+</p>
+
+Video: [`docs/media/gameplay.mp4`](docs/media/gameplay.mp4) (41 s, the prison cell and the help menu).
+
+## Status
+
+**The 3D world renders and the prologue is playable, but slowly: about 5 frames per second.** Measured on Windows 11, NVIDIA RTX 5080 16 GB, Xbox Series X profile.
+
+| Stage | State |
+|---|---|
+| Boot, menus, profile screen | works at 30 FPS; the profile screen is passed automatically |
+| Startup animation | smooth (fixed: it used to jump back and forth) |
+| Loading screens, subtitles | work (fixed: letters used to be missing) |
+| Opening cutscene | plays through, lit |
+| First playable scene (prison) | renders: characters, textures, sky, sunlit exterior; pad and keyboard work |
+| Cell walls and ceiling | drawn in 3 runs out of 3 with the launcher; some corridor pieces can still be missing |
+| Shadowed areas | **black**: the game's ray-traced lighting is not emulated yet |
+| Frame rate in the world | **5.0–5.8 FPS** with the launcher (2.6 without its settings) |
+| Stability | no GPU loss in the test runs of this version |
+
+### Measurements (RTX 5080, same scene, warm cache)
+
+| Settings | FPS in the world | Frame time |
+|---|---|---|
+| none | 2.5–2.6 | 380–395 ms |
+| relay only (`FATALITY_RELAY=2`) | 3.5–3.9 | 259–290 ms |
+| **Fatality launcher** (relay, game buffers in video memory, multi-core copy-back) | **5.0–5.8** | **173–202 ms** |
+
+A frame spends about 105 ms waiting for the GPU, 65–75 ms preparing (about 35 ms of it copying memory) and about 120 ms copying results back, on a separate thread.
+
+## What Fatality fixes
+
+- **Walls and ceilings that vanished.** The game writes end-of-pass values that other command queues wait for. They were only written once the whole command list had run, so the pass that reads the depth pyramid could start too early and cull the room for the rest of the run. They are now written at the right point: the room was whole in 3 runs out of 3 (about 1 in 4 before), at the same frame rate.
+- **Startup animation jumping back.** The opening movie is decoded into three sets of textures in turn. Those textures were only re-read every 8th frame, so most frames showed an older movie frame. A texture that has just changed is now re-read every frame for 2 seconds.
+- **Subtitles with missing letters.** Same cause (the font is a texture written the same way), same fix.
+- **Profile screen blocking the start.** The launcher presses A by itself during the first minute, even when the window is not focused.
+- **Speed settings** measured and enabled by default in the launcher.
+- The window title reads "Grand Theft Auto VI (xx FPS)".
+
+## Known issues
+
+- Areas the sun does not reach are black (ray-traced indirect light and shadows are not emulated).
+- About 5 FPS: enough to test, not to play.
+- Some scenery pieces (corridor walls, roof) can still be missing in some runs.
+- Occasional defects: dark bars or rectangles on some frames, characters see-through when the camera brushes them.
+- Some scenery textures arrive late (texture queue under investigation).
+- About 24 GB of memory in use in the world.
+
+## Install
+
+You need:
+
+- Windows 11 (64-bit) and a recent Direct3D 12 GPU (tested on an NVIDIA RTX 5080);
+- 32 GB of RAM;
+- your copy of Grand Theft Auto VI for Xbox Series (the folder that contains `game_scarlett_master.exe`);
+- [Rust](https://rustup.rs) (the version is pinned by `rust-toolchain.toml`) and the Visual Studio C++ build tools.
+
+Build:
+
+```powershell
+cargo build --profile diag -p fatality --features diagnostics
+```
+
+## Run
+
+```powershell
+powershell -ExecutionPolicy Bypass -File fatality.ps1 -Game "D:\path\to\the\game"
+```
+
+- First run: a few minutes of black screen while shaders are prepared; later runs reuse the cache (`run\cache`).
+- `-Slow` runs without the speed settings; `-NoAutoA` does not pass the profile screen by itself.
+- Each run's log goes to `run\fatality-<date>.log`.
+
+### Controls
+
+A connected Xbox controller is used directly. On the keyboard, when no controller is connected:
+
+| Key | Controller |
+|---|---|
+| Enter / Backspace | A / B |
+| X / Y | X / Y |
+| Esc / Tab | Menu / View |
+| Arrow keys | D-pad |
+| W A S D | left stick |
+| I J K L | right stick |
+| Q / E | LB / RB |
+| Z / C | LT / RT |
+| F / H | left / right stick click |
+
+## License
+
+GPL-3.0-or-later. See `LICENSE` and `NOTICE`.
