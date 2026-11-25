@@ -32,7 +32,7 @@ Video: [`docs/media/gameplay.mp4`](docs/media/gameplay.mp4) (41 s, the prison ce
 | First playable scene (prison) | renders: characters, textures, sky, sunlit exterior; pad and keyboard work |
 | Cell walls and ceiling | drawn in 3 runs out of 3 with the launcher; some corridor pieces can still be missing |
 | Shadowed areas | **black**: the game's ray-traced lighting is not emulated yet |
-| Frame rate in the world | **5.0–5.8 FPS** with the launcher (2.6 without its settings) |
+| Frame rate in the world | **6.6–7.5 FPS** with the launcher (2.6 without its settings) |
 | Stability | no GPU loss in the test runs of this version |
 
 ### Measurements (RTX 5080, same scene, warm cache)
@@ -41,9 +41,10 @@ Video: [`docs/media/gameplay.mp4`](docs/media/gameplay.mp4) (41 s, the prison ce
 |---|---|---|
 | none | 2.5–2.6 | 380–395 ms |
 | relay only (`FATALITY_RELAY=2`) | 3.5–3.9 | 259–290 ms |
-| **Fatality launcher** (relay, game buffers in video memory, multi-core copy-back) | **5.0–5.8** | **173–202 ms** |
+| launcher settings of the previous version (relay, game buffers in video memory, multi-core copy-back) | 5.0–5.8 | 173–202 ms |
+| **Fatality launcher** (+ joined passes, GPU results fetched ahead, indirect draws clamped in windows) | **6.6–7.5** | **133–151 ms** |
 
-A frame spends about 105 ms waiting for the GPU, 65–75 ms preparing (about 35 ms of it copying memory) and about 120 ms copying results back, on a separate thread.
+A frame spends about 80 ms preparing (about 40 ms of it copying memory), about 45 ms waiting for the GPU and about 30 ms copying results back, on a separate thread. The GPU is about 88% busy: the next steps are fewer memory copies on the CPU side and less work on the GPU side.
 
 ## What Fatality fixes
 
@@ -52,12 +53,14 @@ A frame spends about 105 ms waiting for the GPU, 65–75 ms preparing (about 35 
 - **Subtitles with missing letters.** Same cause (the font is a texture written the same way), same fix.
 - **Profile screen blocking the start.** The launcher presses A by itself during the first minute, even when the window is not focused.
 - **Speed settings** measured and enabled by default in the launcher.
+- **Faster GPU result fetch.** The pieces of game buffers the GPU may have changed are copied to PC memory in the same submission as their compare, so the copy-back thread no longer waits about 80 ms per frame for a separate fetch.
+- **Indirect draws in windows.** The game draws thousands of meshes per frame, one indirect record each. Each record was checked by its own GPU pass between two full GPU waits; records are now checked 16 to 64 at a time. The GPU time per frame dropped from about 80 to about 45 ms (checked over 1.2 million draws: identical records once the game is running).
 - The window title reads "Grand Theft Auto VI (xx FPS)".
 
 ## Known issues
 
 - Areas the sun does not reach are black (ray-traced indirect light and shadows are not emulated).
-- About 5 FPS: enough to test, not to play.
+- About 7 FPS: enough to test, not to play.
 - Some scenery pieces (corridor walls, roof) can still be missing in some runs.
 - Occasional defects: dark bars or rectangles on some frames, characters see-through when the camera brushes them.
 - Some scenery textures arrive late (texture queue under investigation).

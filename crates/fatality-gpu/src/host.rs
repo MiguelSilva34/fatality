@@ -1450,6 +1450,8 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+    /// Buffers for [`fetch_ahead`] not in use (buffer, mapping, bytes).
+    ahead: Vec<(ID3D12Resource, usize, u64)>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -1642,6 +1644,33 @@ struct CardPlan {
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
+    /// With [`fetch_ahead`]: every piece of the plan's ranges, copied to PC
+    /// memory right after its compare, in the same submission.
+    ahead: Option<Ahead>,
+}
+
+/// What [`fetch_ahead`] copied for a plan.
+struct Ahead {
+    /// Buffer, mapping, bytes.
+    buffer: (ID3D12Resource, usize, u64),
+    /// Each piece (copy, first byte, end) and where it lies in `buffer`.
+    pieces: std::collections::HashMap<(usize, usize, usize), u64>,
+    /// The number of the sends of title bytes up to this plan's
+    /// (`QUEUE_ORDER`): what the copy holds of them.
+    order: u64,
+}
+
+/// With [`relay`]: whether every piece a plan may have to bring back is
+/// copied to PC memory in the plan's own submission, right after its
+/// compare (`FATALITY_FETCH_AHEAD=1`), so that the thread that lands
+/// flights reads it there. Without it, that thread sent a fetch of the
+/// flagged pieces of its own, which ran behind everything sent to the card
+/// since: about 80 ms of waiting a frame on an RTX 5080, for pieces that
+/// are a few percent of those compared. Copying all the pieces costs the
+/// bus some 70 MB a frame (a couple of milliseconds) instead.
+fn fetch_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FATALITY_FETCH_AHEAD").is_some_and(|v| v == "1"))
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3058,6 +3087,7 @@ impl Host {
                 fetched: None,
                 taken: 0,
                 out: 0,
+                ahead: Vec::new(),
             })
         }
     }
@@ -3228,6 +3258,7 @@ impl Host {
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
+            ahead: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -3261,6 +3292,39 @@ impl Host {
             }
         }
         work.taken = at;
+        // Every piece of every range, each once, for `fetch_ahead`: only
+        // when every range is compared (else the old fetch serves the plan).
+        type Pieces = Vec<(Arc<crate::shadow::Shadow>, usize, usize, u64)>;
+        let mut ahead: Option<(Pieces, Ahead)> = None;
+        if flown && fetch_ahead() && !plan.ranges.is_empty() && plan.ranges.iter().all(|r| r.compared) {
+            let mut pieces: Pieces = Vec::new();
+            let mut at_of = std::collections::HashMap::new();
+            let mut total = 0u64;
+            for r in &plan.ranges {
+                let copy = Arc::as_ptr(&r.shadow) as usize;
+                for p in 0..r.span.pieces {
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    if lo < hi && !at_of.contains_key(&(copy, lo, hi)) {
+                        at_of.insert((copy, lo, hi), total);
+                        pieces.push((r.shadow.clone(), lo, hi, total));
+                        total += (hi - lo) as u64;
+                    }
+                }
+            }
+            let buffer = match work.ahead.iter().position(|b| b.2 >= total) {
+                Some(i) => Some(work.ahead.swap_remove(i)),
+                None => {
+                    let size = total.next_multiple_of(4 << 20);
+                    self.shared_buffer(size).map(|(buffer, data)| {
+                        name(&buffer, || "pieces of copies in the card's memory, fetched ahead".into());
+                        (buffer, data as usize, size)
+                    })
+                }
+            };
+            if let Some(buffer) = buffer {
+                ahead = Some((pieces, Ahead { buffer, pieces: at_of, order: sent_as }));
+            }
+        }
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -3297,12 +3361,22 @@ impl Host {
                         list.Dispatch(hash_groups(r.span.pieces), 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    // The pieces as they are now, to PC memory, behind the
+                    // compare (`fetch_ahead`).
+                    if let Some((pieces, a)) = &ahead {
+                        for (shadow, lo, hi, at) in pieces {
+                            list.CopyBufferRegion(&a.buffer.0, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                        }
+                    }
                     list.Close()?;
                     list.cast()
                 })()
             };
             match recorded {
-                Ok(list) => plan.check = Some(list),
+                Ok(list) => {
+                    plan.check = Some(list);
+                    plan.ahead = ahead.take().map(|(_, a)| a);
+                }
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
@@ -3326,11 +3400,14 @@ impl Host {
     /// ([`Host::card_back`]): its lists are free for the next plan. Called
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
-    fn card_done(&self, plan: CardPlan) {
+    fn card_done(&self, mut plan: CardPlan) {
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
         };
+        if let Some(a) = plan.ahead.take() {
+            work.ahead.push(a.buffer);
+        }
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
@@ -3370,6 +3447,10 @@ impl Host {
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up.
     fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+        if !plans.is_empty() && plans.iter().all(|p| p.ahead.is_some()) {
+            self.relay_card_back_ahead(plans);
+            return;
+        }
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -3480,6 +3561,65 @@ impl Host {
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
+    }
+
+    /// [`Host::relay_card_back`] for plans whose pieces were copied in their
+    /// own submissions ([`fetch_ahead`]): the flagged ones are merged from
+    /// there, plan by plan in the line's order, each with the sends its
+    /// copy holds. Nothing is sent to the card and nothing waited for.
+    fn relay_card_back_ahead(&self, plans: &[&CardPlan]) {
+        let differs = {
+            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
+        };
+        let Some((differs, dwords)) = differs else {
+            return;
+        };
+        // SAFETY: the mapping of the results; the compares of these plans
+        // have run, and their dwords are given to no other plan before
+        // these are done with (`card_done`).
+        let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
+        let mut title = Vec::new();
+        let (mut written, mut last) = (0, 0);
+        for plan in plans {
+            let Some(a) = &plan.ahead else { continue };
+            let flags: Vec<(usize, u32, bool)> = plan
+                .ranges
+                .iter()
+                .flat_map(|r| {
+                    (0..r.span.pieces).map(move |p| {
+                        let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
+                        (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, flagged)
+                    })
+                })
+                .collect();
+            let fetched = flagged_pieces(&flags);
+            let mut seen = std::collections::HashSet::new();
+            let mut pieces = 0u64;
+            for r in &plan.ranges {
+                let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                for p in 0..r.span.pieces {
+                    if !fetched.contains(&(copy, r.span.first + p)) {
+                        continue;
+                    }
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    if lo >= hi || !seen.insert((copy, lo, hi)) {
+                        continue;
+                    }
+                    let Some(&at) = a.pieces.get(&(copy, lo, hi)) else { continue };
+                    // SAFETY: the mapping of the plan's copy, which its
+                    // submission has run; the piece lies inside it.
+                    let gpu = unsafe { std::slice::from_raw_parts((a.buffer.1 + at as usize) as *const u8, hi - lo) };
+                    written += r.shadow.card_merge_relay(lo, gpu, a.order, &mut title);
+                    pieces += 1;
+                }
+                crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+            }
+            crate::shadow::CARD_STATS[3].fetch_add(pieces, Ordering::Relaxed);
+            last = last.max(a.order);
+        }
+        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::shadow::relay_fetched(last);
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first

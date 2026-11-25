@@ -68,6 +68,12 @@ if (-not $Slow) {
     $env:FATALITY_CARD_REHASH_RUNS = '1'
     $env:FATALITY_JOIN_COPIES = '1'
     $env:FATALITY_WIDE_MERGE = '1'
+    # GPU results copied to PC memory right after their compare (no wait
+    # on another fetch), and indirect draws clamped by windows of records
+    # instead of one pass and two GPU waits per draw.
+    # RTX 5080, same scene: 4.9 FPS without, 5.6 with the first, 7.0 with both.
+    $env:FATALITY_FETCH_AHEAD = '1'
+    $env:FATALITY_INDIRECT_WINDOW = '1'
 }
 
 # Copies each page of shared memory again every 60 frames: the game writes
