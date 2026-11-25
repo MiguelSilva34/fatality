@@ -63,6 +63,7 @@ fn build() -> &'static [u8; 32] {
                 for name in [
                     "FATALITY_WAVE_WIDE",
                     "FATALITY_WAVE_DEEP_SKIPS",
+                    "FATALITY_WAVE_DEEP_SKIPS_NOT",
                     "FATALITY_WAVE_OWN_BITS",
                     "FATALITY_F16_NEAREST",
                 ] {

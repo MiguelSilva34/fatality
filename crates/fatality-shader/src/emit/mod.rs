@@ -271,6 +271,7 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    DEEP_SKIPS_OFF.with(|off| off.set(deep_skips_excluded(container)));
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -389,7 +390,8 @@ pub fn emit(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`FATALITY_WAVE_DEEP_SKIPS=0` and `FATALITY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("FATALITY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep_on = std::env::var_os("FATALITY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0")
+                    && !DEEP_SKIPS_OFF.with(std::cell::Cell::get);
                 let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -1740,4 +1742,43 @@ mod barycentric_tests {
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
+}
+
+thread_local! {
+    /// The program [`translate`] is translating is listed in
+    /// `FATALITY_WAVE_DEEP_SKIPS_NOT`.
+    static DEEP_SKIPS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the container's program is kept out of the "without skips,
+/// scalars followed" form: `FATALITY_WAVE_DEEP_SKIPS_NOT=<hash>,...`, the
+/// 16-digit hashes the log names shaders by (BLAKE3 of the container).
+/// Testers found the 14 tiled sun-shadow programs (`CS_ShadowRenderTiled*`)
+/// wrong in that form on 32-lane hosts while other programs are better in
+/// it, so the whole switch (`FATALITY_WAVE_DEEP_SKIPS=0`) is too blunt: on
+/// an RTX 5080 it made flicker twelve times worse.
+/// The default list: the 14 tiled sun-shadow programs
+/// (`CS_ShadowRenderTiledCascades*`, `CS_ShadowRenderTiledMisc*`). On an RTX
+/// 5080, keeping them out of the form took the frames where sunlit hair and
+/// patches of the scene flicked between lit and dark from 38 in 300 to 0,
+/// at the same frame rate. `FATALITY_WAVE_DEEP_SKIPS_NOT=` (empty) keeps
+/// none out.
+const DEEP_SKIPS_NOT: [&str; 14] = [
+    "922e1d0ee1e19a85", "d7db57731ada919b", "ab5455fc6abb804f", "be6ce5d849d51127",
+    "191ecaed66eea3b1", "31d703207b51549a", "56f3bf2d9388e5a7", "804b342cb4b9d1e9",
+    "abd7a22106898c66", "1d44a723bdebbf27", "b4b0427232707598", "240cb516c1af0bc3",
+    "466ec41d3f9d24c0", "65de113e23fa4fdd",
+];
+
+fn deep_skips_excluded(container: &[u8]) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("FATALITY_WAVE_DEEP_SKIPS_NOT") {
+        Ok(v) => v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(),
+        Err(_) => DEEP_SKIPS_NOT.iter().map(|h| (*h).to_owned()).collect(),
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex();
+    list.iter().any(|h| hash.starts_with(h.as_str()))
 }
