@@ -754,7 +754,23 @@ pub(crate) fn presented() -> u64 {
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
-extern "system" fn present(
+/// Microseconds the title's presents took since the last frame-rate line
+/// (settling for them, our copy to the window, the window's present).
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+
+/// [`PRESENT_US`], taken.
+pub(crate) fn take_present_us() -> u64 {
+    PRESENT_US.swap(0, Ordering::Relaxed)
+}
+
+extern "system" fn present(this: This, planes: u32, plane_parameters: *const Plane, parameters: *const u8) -> HRESULT {
+    let started = std::time::Instant::now();
+    let result = present_timed(this, planes, plane_parameters, parameters);
+    PRESENT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    result
+}
+
+fn present_timed(
     _: This,
     planes: u32,
     plane_parameters: *const Plane,
