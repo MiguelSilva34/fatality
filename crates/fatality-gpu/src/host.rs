@@ -1669,6 +1669,28 @@ struct Ahead {
 /// since: about 80 ms of waiting a frame on an RTX 5080, for pieces that
 /// are a few percent of those compared. Copying all the pieces costs the
 /// bus some 70 MB a frame (a couple of milliseconds) instead.
+/// With [`fetch_ahead`]: whether only the pieces the card has been seen
+/// to write are copied ahead (`FATALITY_FETCH_AHEAD_SEEN=1`).
+///
+/// Copying every piece of every compared range planned 5.5-6.1 GB a frame
+/// of copies to PC memory (the 182 MB heap buffer's pieces in each of 37
+/// submissions), of which 1,200 pieces of 16,800 differ: the GPU trace of
+/// the cell (Nsight) had the copy engine busy 41 % of the frame and 1.58
+/// GB a frame crossing PCIe to the PC, with the shaders' units 4 % busy.
+/// The card writes the same pieces from frame to frame: these are copied
+/// ahead, and a batch in which a piece never seen written differs is
+/// fetched the old way (a fetch and a wait), which also teaches the piece.
+fn fetch_ahead_seen() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FATALITY_FETCH_AHEAD_SEEN").is_some_and(|v| v == "1"))
+}
+
+/// Batches [`fetch_ahead_seen`] sent the old way since the last frame line.
+static AHEAD_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes [`fetch_ahead`] copied to PC memory since the last frame line.
+static AHEAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn fetch_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FATALITY_FETCH_AHEAD").is_some_and(|v| v == "1"))
@@ -3341,8 +3363,15 @@ impl Host {
             let mut total = 0u64;
             for r in &plan.ranges {
                 let copy = Arc::as_ptr(&r.shadow) as usize;
+                let start = r.shadow.span().0;
                 for p in 0..r.span.pieces {
                     let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    // Only the pieces the card has been seen to write
+                    // (`fetch_ahead_seen`); a flagged piece left out sends
+                    // the plan's batch the old way.
+                    if fetch_ahead_seen() && !r.shadow.card_seen(start + lo as u64, (hi - lo) as u64) {
+                        continue;
+                    }
                     if lo < hi && !at_of.contains_key(&(copy, lo, hi)) {
                         at_of.insert((copy, lo, hi), total);
                         pieces.push((r.shadow.clone(), lo, hi, total));
@@ -3350,6 +3379,7 @@ impl Host {
                     }
                 }
             }
+            AHEAD_BYTES.fetch_add(total, Ordering::Relaxed);
             let buffer = match work.ahead.iter().position(|b| b.2 >= total) {
                 Some(i) => Some(work.ahead.swap_remove(i)),
                 None => {
@@ -3486,8 +3516,7 @@ impl Host {
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up.
     fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
-        if !plans.is_empty() && plans.iter().all(|p| p.ahead.is_some()) {
-            self.relay_card_back_ahead(plans);
+        if !plans.is_empty() && plans.iter().all(|p| p.ahead.is_some()) && self.relay_card_back_ahead(plans) {
             return;
         }
         let differs = {
@@ -3606,18 +3635,39 @@ impl Host {
     /// own submissions ([`fetch_ahead`]): the flagged ones are merged from
     /// there, plan by plan in the line's order, each with the sends its
     /// copy holds. Nothing is sent to the card and nothing waited for.
-    fn relay_card_back_ahead(&self, plans: &[&CardPlan]) {
+    /// False, with nothing merged, if a flagged piece of one of the plans
+    /// was not copied ahead ([`fetch_ahead_seen`]): the caller fetches the
+    /// batch the old way.
+    fn relay_card_back_ahead(&self, plans: &[&CardPlan]) -> bool {
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
         let Some((differs, dwords)) = differs else {
-            return;
+            return true;
         };
         // SAFETY: the mapping of the results; the compares of these plans
         // have run, and their dwords are given to no other plan before
         // these are done with (`card_done`).
         let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
+        // Every flagged piece copied ahead, or none of the batch is merged
+        // here.
+        if fetch_ahead_seen() {
+            for plan in plans {
+                let Some(a) = &plan.ahead else { continue };
+                for r in &plan.ranges {
+                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                    for p in 0..r.span.pieces {
+                        let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
+                        let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                        if flagged && lo < hi && !a.pieces.contains_key(&(copy, lo, hi)) {
+                            AHEAD_MISSED.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         let mut title = Vec::new();
         let (mut written, mut last) = (0, 0);
         for plan in plans {
@@ -3659,6 +3709,7 @@ impl Host {
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         crate::shadow::relay_fetched(last);
+        true
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -6221,7 +6272,7 @@ impl Meter {
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); fetched ahead to PC memory {:.1} MB, {:.1} batches fetched the old way",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
@@ -6231,7 +6282,9 @@ impl Meter {
                     per_frame(3),
                     per_frame(4) / 1e6,
                     per_frame(5),
-                    per_frame(6) / 1e3
+                    per_frame(6) / 1e3,
+                    AHEAD_BYTES.swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
+                    AHEAD_MISSED.swap(0, Ordering::Relaxed) as f64 / frames
                 );
             }
             tracing::info!(

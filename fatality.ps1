@@ -74,6 +74,11 @@ if (-not $Slow) {
     # RTX 5080, same scene: 4.9 FPS without, 5.6 with the first, 7.0 with both.
     $env:FATALITY_FETCH_AHEAD = '1'
     $env:FATALITY_INDIRECT_WINDOW = '1'
+    # Only the pieces of GPU memory the game is seen to write are copied
+    # ahead (1.2 GB a frame instead of 5.5-6.1 GB); the GPU trace showed the
+    # copies, not the shaders, keeping the card busy.
+    # RTX 5080, same scene: 7.2-7.4 FPS without, 9.1 with it.
+    $env:FATALITY_FETCH_AHEAD_SEEN = '1'
 }
 
 # Copies each page of shared memory again every 60 frames: the game writes

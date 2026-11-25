@@ -39,6 +39,9 @@ pub(crate) struct Shadow {
     swept: Mutex<Vec<u64>>,
     /// Whether the memory is view memory (physical pages, guarded).
     view: std::sync::atomic::AtomicBool,
+    /// Copies in the card's memory: the 64 KiB pieces of title memory
+    /// (address >> 16) the card has been seen to write ([`Shadow::card_seen`]).
+    seen: Mutex<std::collections::HashSet<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1653,6 +1656,25 @@ impl Shadow {
         address.checked_sub(self.start).filter(|&at| at < self.len)
     }
 
+    /// The card wrote `[at, at + n)` (offsets in the copy).
+    fn saw_card_write(&self, at: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let (from, to) = ((self.start + at as u64) >> 16, (self.start + (at + n - 1) as u64) >> 16);
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).extend(from..=to);
+    }
+
+    /// Whether the card has been seen to write a 64 KiB piece of title
+    /// memory that `[address, address + len)` touches.
+    pub(crate) fn card_seen(&self, address: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        ((address >> 16)..=((address + len - 1) >> 16)).any(|piece| seen.contains(&piece))
+    }
+
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
         (self.start + self.len).saturating_sub(address)
@@ -1712,6 +1734,7 @@ impl Shadow {
             // Never swept: due at their first turn (`slot_frame`).
             swept: Mutex::new(vec![0; pages as usize]),
             view: std::sync::atomic::AtomicBool::new(false),
+            seen: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2614,6 +2637,7 @@ impl Shadow {
         };
         let last = last_difference(gpu, old).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
+        self.saw_card_write(at, n);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
         title.clear();
         title.resize(n, 0);
@@ -2681,6 +2705,7 @@ impl Shadow {
         };
         let last = last_difference(gpu, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
+        self.saw_card_write(at, n);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
