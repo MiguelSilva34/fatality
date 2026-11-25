@@ -61,7 +61,19 @@ if (-not $Slow) {
     $env:FATALITY_WIDE_BACK = '1'
     $env:FATALITY_CARD_BUFFERS_MIN_MB = '1'
     $env:FATALITY_CARD_BUFFERS_MB = '2048'
+    # More command lists in flight before waiting, our hash passes joined,
+    # adjacent copies joined, GPU results merged on several threads.
+    # RTX 5080: 5.0-5.8 FPS before, 6.0-7.1 with these.
+    $env:FATALITY_LATE_WAIT_LISTS = '512'
+    $env:FATALITY_CARD_REHASH_RUNS = '1'
+    $env:FATALITY_JOIN_COPIES = '1'
+    $env:FATALITY_WIDE_MERGE = '1'
 }
+
+# Copies each page of shared memory again every 60 frames: the game writes
+# some of it through other addresses, which left walls and ceilings missing
+# for a whole run. Walls drawn in 3 runs of 3 with it; costs about 0.5 FPS.
+$env:FATALITY_VIEW_SWEEP = '60'
 
 $log = "$run\fatality-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 "Log: $log.log"

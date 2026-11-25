@@ -814,6 +814,47 @@ extern "system" fn present(
             crate::capture::dump_targets(frame);
         }
     }
+    // Diagnostics: what each present shows, logged when it changes (how
+    // many planes, and each plane's resources), to find presents whose
+    // first plane is not the picture.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if !plane_parameters.is_null() {
+        static LAST: std::sync::Mutex<Vec<(u64, Vec<usize>)>> = std::sync::Mutex::new(Vec::new());
+        // SAFETY: the title passes `planes` plane descriptions, each with
+        // `count` resources.
+        let now: Vec<(u64, Vec<usize>)> = unsafe {
+            std::slice::from_raw_parts(plane_parameters, planes as usize)
+                .iter()
+                .map(|p| {
+                    let r = if p.resources.is_null() {
+                        Vec::new()
+                    } else {
+                        std::slice::from_raw_parts(p.resources, p.count as usize).iter().map(|&r| r as usize).collect()
+                    };
+                    (p.token, r)
+                })
+                .collect()
+        };
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != now {
+            let shown: Vec<String> = now
+                .iter()
+                .map(|(token, rs)| {
+                    let sizes: Vec<String> = rs
+                        .iter()
+                        .map(|&r| match crate::resource::host_resource(r as This) {
+                            // SAFETY: a live resource.
+                            Some(t) => { let d = unsafe { t.GetDesc() }; format!("{r:#x} {}x{} f{}", d.Width, d.Height, d.Format.0) }
+                            None => format!("{r:#x} (no host texture)"),
+                        })
+                        .collect();
+                    format!("token {token:#x} {sizes:?}")
+                })
+                .collect();
+            tracing::info!(frame = FRAMES.load(Ordering::Relaxed) + 1, planes, ?shown, "present planes changed");
+            *last = now;
+        }
+    }
     #[cfg(windows)]
     if planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
