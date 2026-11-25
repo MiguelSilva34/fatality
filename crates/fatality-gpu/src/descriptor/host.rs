@@ -221,8 +221,11 @@ fn stale_out() -> bool {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
+    /// Ranges kept until a pass takes them: 32 times what was (2^15), which
+    /// a world loading overflowed. Folding them into one range beyond that
+    /// made the pass look at three times as many slots a frame (13 ms of
+    /// texture refreshes against 4-6) when it happened at every overflow.
+    const MOST: usize = 1 << 20;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
@@ -237,10 +240,18 @@ pub(crate) fn remapped(at: usize, len: usize) {
         return;
     }
     if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
+        // Too many for the next pass to take one by one (no pass ran: no
+        // shader that picks textures by index is bound, or a world loads):
+        // they become one range over all of them, so every slot there is
+        // looked at again. They were dropped, and which placed textures got
+        // looked at again then depended on timing: the cell's walls and
+        // window frame could be missing for whole runs, at random (the same
+        // cause was found in PastiiJay/klbf-lab, GPL-3.0).
         STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+        let (lo, hi) = ranges.iter().fold((start, end), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)));
         ranges.clear();
+        ranges.push((lo, hi));
+        return;
     }
     ranges.push((start, end));
 }

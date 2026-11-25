@@ -8,6 +8,8 @@
 # -Cache    shader and pipeline cache (default: .\run\cache)
 # -Slow     without the speed settings
 # -NoAutoA  do not press A by itself on the profile screen
+# -FastMenus menus and loading screens up to 250 FPS instead of the 30 the
+#           game asks for (the world runs below 30 FPS anyway)
 #
 # First run: a few minutes of black screen while shaders are prepared;
 # later runs reuse the cache. The log goes to .\run\fatality-<time>.log.
@@ -16,7 +18,8 @@ param(
     [string]$Data = "$PSScriptRoot\run\data",
     [string]$Cache = "$PSScriptRoot\run\cache",
     [switch]$Slow,
-    [switch]$NoAutoA
+    [switch]$NoAutoA,
+    [switch]$FastMenus
 )
 
 $exe = "$PSScriptRoot\target\diag\fatality.exe"
@@ -85,6 +88,12 @@ if (-not $Slow) {
 # some of it through other addresses, which left walls and ceilings missing
 # for a whole run. Walls drawn in 3 runs of 3 with it; costs about 0.5 FPS.
 $env:FATALITY_VIEW_SWEEP = '60'
+
+if ($FastMenus) {
+    # The game paces itself on a 33.3 ms frame clock (30 FPS); a 4 ms one
+    # lets menus and loading screens reach 250 FPS (RTX 5080: 250 measured).
+    $env:FATALITY_FRAME_INTERVAL_US = '4000'
+}
 
 $log = "$run\fatality-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 "Log: $log.log"

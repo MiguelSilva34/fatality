@@ -39,6 +39,22 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `FATALITY_FRAME_INTERVAL_US=<n>`: the frame interval used whatever the
+/// title asks for (it asks 33,333 us in its menus and in the world, 30 FPS
+/// at most). A short one (4,000 us: 250 FPS at most) lets the menus run as
+/// fast as the card draws them. The title's own timing is its business: a
+/// title that counts frames rather than time would run faster with it.
+fn interval_override() -> Option<Duration> {
+    static OURS: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *OURS.get_or_init(|| {
+        std::env::var("FATALITY_FRAME_INTERVAL_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&us| us > 0)
+            .map(Duration::from_micros)
+    })
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,9 +65,10 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
+    let interval = match (length, interval_override()) {
+        (_, Some(ours)) => ours,
+        (0, None) => SIXTIETH,
+        (us, None) => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
@@ -99,7 +116,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: interval_override().unwrap_or(SIXTIETH),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();

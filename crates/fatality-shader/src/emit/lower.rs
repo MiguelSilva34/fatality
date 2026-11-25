@@ -8694,7 +8694,25 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // VOP3 (`v_interp_p2_f16`): its output modifier, then its
+                    // clamp, in f32, and the half op_sel bit 3 names. They
+                    // were dropped and the low half always written: a result
+                    // meant for the high half overwrote the low one and the
+                    // high one kept stale bits (as upstream VIctory #1696
+                    // describes for its translator).
+                    if let Fields::Valu(v) = &inst.fields {
+                        if v.omod != 0 {
+                            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod & 3)];
+                            let k = self.s.m.f32(factor.to_bits());
+                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                        let h16 = to_f16(self, f);
+                        return self.write_half(inst, h16, None);
+                    }
                     let lo = to_f16(self, f);
                     self.low_half(inst, reg, lo)
                 } else if matches!(eval, Eval::Mode(1)) {
