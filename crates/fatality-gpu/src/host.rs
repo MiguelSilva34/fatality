@@ -2185,6 +2185,27 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) || touches(written, dst, dst + len) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            // Diagnostics: which copies settle the flights.
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                if SEEN.fetch_add(1, Ordering::Relaxed) % 20 == 0 {
+                                    let card = |at: usize| {
+                                        crate::shadow::find(at as u64, len as u64)
+                                            .map(|s| (s.card_sides().is_some(), format!("{:#x}", s.span().0), s.span().1))
+                                    };
+                                    tracing::info!(
+                                        dst = format_args!("{dst:#x}"),
+                                        src = format_args!("{src:#x}"),
+                                        len,
+                                        src_written = touches(written, src, src + len),
+                                        dst_written = touches(written, dst, dst + len),
+                                        dst_copy = ?card(dst),
+                                        src_copy = ?card(src),
+                                        "a title buffer copy settles the flights"
+                                    );
+                                }
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -2193,6 +2214,23 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                            // Diagnostics: which fills settle the flights.
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                if SEEN.fetch_add(1, Ordering::Relaxed) % 50 == 0 {
+                                    let at = written.partition_point(|r| r.1 <= src);
+                                    let shadow = crate::shadow::find(src as u64, len as u64);
+                                    tracing::info!(
+                                        src = format_args!("{src:#x}"),
+                                        len,
+                                        written = ?written.get(at).map(|r| (format!("{:#x}", r.0), r.1 - r.0)),
+                                        ranges = written.len(),
+                                        copy = ?shadow.as_ref().map(|s| (s.card_sides().is_some(), s.left(src as u64))),
+                                        "a fill of upload memory settles the flights"
+                                    );
+                                }
+                            }
                         }
                         return Some(WHY_READ);
                     }
