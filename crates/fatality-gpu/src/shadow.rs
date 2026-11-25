@@ -35,6 +35,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Per page: the frame [`Shadow::sweep`] last copied it in.
+    swept: Mutex<Vec<u64>>,
+    /// Whether the memory is view memory (physical pages, guarded).
+    view: std::sync::atomic::AtomicBool,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1705,6 +1709,13 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            // Staggered: the pages of a buffer do not all come due at once.
+            swept: Mutex::new(
+                (0..pages)
+                    .map(|i| (start / PAGE as u64 + i) % sweep_frames().max(1))
+                    .collect(),
+            ),
+            view: std::sync::atomic::AtomicBool::new(false),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2387,8 +2398,14 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if let Some((now, written, view)) = crate::watch::writes_view(from, to, true) {
                 self.watched.store(1, Ordering::Relaxed);
+                if let Some(view) = view {
+                    self.view.store(view, Ordering::Relaxed);
+                }
+                if self.view.load(Ordering::Relaxed) {
+                    self.sweep(from, to);
+                }
                 let copied = self.copy_stale(from, to, now, &written);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2408,6 +2425,48 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
+    }
+
+    /// View memory only: the pages of `[from, to)` not copied for
+    /// [`sweep_frames`] frames are taken as written, so the next copy takes
+    /// them whatever the guards say. The title writes such pages through
+    /// other views of the same physical pages too (its pools), where no
+    /// guard of ours is; a copy that missed such a write kept the old
+    /// bytes for the rest of the run. The prison cell's walls and ceiling
+    /// (the instance and meshlet data they are drawn from) were missing in
+    /// about three runs out of four, for the whole run: their draws ran and
+    /// produced nothing. Copying everything at every refresh brought them
+    /// back every time, at seconds per frame; a page every so many frames
+    /// costs a fraction of that.
+    /// `FATALITY_VIEW_SWEEP=<frames>` (off by default: it cost 10-15 % of the
+    /// frame rate, 10-70 MB a frame, and the cell's walls already draw
+    /// with `FATALITY_CUT_WRITES=1`; 60 is a sensible value to try).
+    fn sweep(&self, from: usize, to: usize) {
+        let every = sweep_frames();
+        if every == 0 || from >= to {
+            return;
+        }
+        let frame = crate::frame::current();
+        let base = self.start as usize / PAGE;
+        let mut swept = self.swept.lock().unwrap_or_else(|e| e.into_inner());
+        let mut due = Vec::new();
+        for page in from / PAGE..=(to - 1) / PAGE {
+            let Some(at) = swept.get_mut(page - base) else { continue };
+            if frame.saturating_sub(*at) >= every {
+                *at = frame;
+                due.push(page - base);
+            }
+        }
+        drop(swept);
+        if due.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::Swept, (due.len() * PAGE) as u64);
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        for i in due {
+            copied[i] = 0;
+        }
     }
 
     /// Copies the pages of `[from, to)` written after their last copy
@@ -3183,4 +3242,13 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// Frames between two copies of a page of view memory whatever its guards
+/// say ([`Shadow::sweep`]): `FATALITY_VIEW_SWEEP`, 0 (never) by default.
+fn sweep_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("FATALITY_VIEW_SWEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
 }
