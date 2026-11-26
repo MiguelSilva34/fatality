@@ -14,11 +14,12 @@
 //! through the list methods there were before. They begin while the title
 //! still records: every [`CHUNK`] words are handed over.
 //!
-//! What is not as theirs: their submissions go into a line served by a
-//! thread of theirs (their asynchronous submission), which this build does
-//! not have. Here a submission waits until its lists are translated (the
-//! submitting thread translates what no thread of ours has begun) and then
-//! goes on as before. And the calls are carried out on the title's list
+//! What is not as theirs: without the line of submissions
+//! (`crate::queue::behind`, `FATALITY_ASYNC_SUBMIT=1`) a submission waits
+//! until its lists are translated (the submitting thread translates what no
+//! thread of ours has begun) and then goes on as before; with it the
+//! submission goes into the line untranslated ([`submitted`]) and the line's
+//! thread translates what is left. And the calls are carried out on the title's list
 //! itself (its host list, draw state, parts cut at waits, upload memory),
 //! not on a list of ours, so that everything from the submission on (cuts,
 //! held submissions, recycling, late runs) sees what it saw before. A reset
@@ -38,7 +39,7 @@ use super::*;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
@@ -67,6 +68,18 @@ pub(super) struct Lane {
     inner: Mutex<Inner>,
     /// `Inner::running` was let go of.
     moved: Condvar,
+    /// Submissions of the list in the line of submissions whose host sides
+    /// may not be taken yet, oldest first ([`submitted`]).
+    takers: Mutex<Vec<Weak<dyn Taken>>>,
+}
+
+/// A submission in the line of submissions (`crate::queue::behind`) whose
+/// lists' host sides are taken once they are translated: by the line's
+/// thread when its turn comes, or before a reset or the last release of one
+/// of its lists, whichever is first. The host side is the recording: the
+/// reset would throw it away. Taking it twice does nothing.
+pub(crate) trait Taken: Send + Sync {
+    fn take(&self);
 }
 
 // SAFETY: `words` is used by one thread at a time (D3D12's rule for a list,
@@ -96,6 +109,7 @@ impl Lane {
             words: UnsafeCell::new(Vec::new()),
             inner: Mutex::default(),
             moved: Condvar::new(),
+            takers: Mutex::new(Vec::new()),
         })
     }
 
@@ -217,6 +231,59 @@ impl Lane {
         }
     }
 
+    /// [`Self::settle`] of what was handed over already: for a submission in
+    /// the line ([`finish`]), on whichever thread takes it. Nobody records
+    /// into the list then, and everything was handed over at the submission:
+    /// the words not handed over are not touched here.
+    fn finish(&self) {
+        loop {
+            self.run(false);
+            let mut inner = held(&self.inner);
+            while inner.running {
+                inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            if inner.chunks.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// A submission of the list goes into the line of submissions
+    /// ([`submitted`]): `taker` takes it.
+    fn taken_by(&self, taker: &Arc<dyn Taken>) {
+        let mut takers = held(&self.takers);
+        // (Those the line has done with are gone.)
+        takers.retain(|t| t.strong_count() > 0);
+        takers.push(Arc::downgrade(taker));
+    }
+
+    /// Takes the submissions of the list older than `me` ([`take_before`]).
+    fn take_older(&self, me: *const ()) {
+        let older: Vec<Weak<dyn Taken>> = {
+            let mut takers = held(&self.takers);
+            match takers.iter().position(|t| t.as_ptr().cast::<()>() == me) {
+                Some(at) => takers.drain(..at).collect(),
+                None => Vec::new(),
+            }
+        };
+        for taker in older {
+            if let Some(taker) = taker.upgrade() {
+                taker.take();
+            }
+        }
+    }
+
+    /// Takes the submissions of the list that the line has not taken yet,
+    /// oldest first: before a reset or the last release.
+    fn take_submitted(&self) {
+        let takers = std::mem::take(&mut *held(&self.takers));
+        for taker in takers {
+            if let Some(taker) = taker.upgrade() {
+                taker.take();
+            }
+        }
+    }
+
     /// The streams of the recording before are not needed any more (after
     /// [`Self::settle`], at a reset).
     fn forget(&self) {
@@ -270,6 +337,9 @@ fn start() {
             .clamp(1, 32);
         for i in 0..threads {
             let worker = || loop {
+                // What it translates may be what the line of submissions
+                // waits for: it never waits for the line.
+                crate::queue::no_drain_here();
                 let lane = {
                     let mut ready = held(&READY);
                     loop {
@@ -302,6 +372,41 @@ pub(super) fn settle(lists: &[This]) {
     }
     if any {
         STATS[3].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+/// A submission of `lists` goes into the line of submissions untranslated
+/// (`crate::queue::behind`): what was written down and not handed over yet
+/// goes to the threads that translate (on the title's thread that submits:
+/// nobody records into the lists now), and `taker` is what a reset or the
+/// last release of one of them takes first.
+pub(super) fn submitted(lists: &[This], taker: &Arc<dyn Taken>) {
+    for &l in lists {
+        if let Some(lane) = lane(l) {
+            lane.hand_over(true);
+            lane.taken_by(taker);
+        }
+    }
+}
+
+/// Returns once the `lists` of a submission in the line are translated, the
+/// calling thread translating what no thread of ours has begun.
+pub(super) fn finish(lists: &[This]) {
+    for &l in lists {
+        if let Some(lane) = lane(l) {
+            lane.finish();
+        }
+    }
+}
+
+/// Takes the submissions of `lists` that are older than `me`, the one about
+/// to be taken: a list submitted twice before its reset gives its host side
+/// to the first.
+pub(super) fn take_before(lists: &[This], me: *const ()) {
+    for &l in lists {
+        if let Some(lane) = lane(l) {
+            lane.take_older(me);
+        }
     }
 }
 
@@ -481,6 +586,8 @@ extern "system" fn list_close(this: This) -> HRESULT {
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if let Some(lane) = lane(this) {
         let began = std::time::Instant::now();
+        // A submission of it the line has not taken yet is taken first.
+        lane.take_submitted();
         lane.settle();
         lane.forget();
         STATS[3].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -497,6 +604,7 @@ extern "system" fn list_release(this: This) -> u32 {
     if let Some(lane) = lane(this)
         && object::last_reference(this)
     {
+        lane.take_submitted();
         lane.settle();
     }
     super::list_release(this)
@@ -850,6 +958,7 @@ pub(super) mod tests {
             words: UnsafeCell::new(Vec::new()),
             inner: Mutex::default(),
             moved: Condvar::new(),
+            takers: Mutex::new(Vec::new()),
         });
         lane.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, Word::word(-7i32), 5]);
         let viewport = [1.0f32, 2.0, 3.0, 4.0, 0.0, 1.0];
@@ -878,6 +987,58 @@ pub(super) mod tests {
         slot[1] = 99;
         assert_eq!((kept[1], record(slot.as_ptr() as u64)[1]), (2, 99));
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// What a submission in the line of submissions takes: before a reset
+    /// every one of the list's not taken yet, oldest first; a later one
+    /// takes the older ones first; one the line is done with is not taken;
+    /// the words handed over at the submission are translated by whoever
+    /// takes it.
+    #[test]
+    fn a_reset_takes_what_the_line_has_not_taken() {
+        struct Noted {
+            name: &'static str,
+            lane: Arc<Lane>,
+            log: Arc<Mutex<Vec<&'static str>>>,
+            done: Mutex<bool>,
+        }
+        impl Taken for Noted {
+            fn take(&self) {
+                self.lane.take_older(std::ptr::from_ref(self).cast());
+                let mut done = held(&self.done);
+                if !*done {
+                    *done = true;
+                    self.lane.finish();
+                    held(&self.log).push(self.name);
+                }
+            }
+        }
+        let name = Box::new(0u64);
+        let lane = Lane::new(std::ptr::from_ref(&*name).cast());
+        let log: Arc<Mutex<Vec<&'static str>>> = Default::default();
+        let noted = |name| -> Arc<dyn Taken> {
+            Arc::new(Noted { name, lane: lane.clone(), log: log.clone(), done: Mutex::new(false) })
+        };
+        let (first, second, third) = (noted("first"), noted("second"), noted("third"));
+        for i in 0..10 {
+            lane.put(PROBE, &[i]);
+        }
+        lane.hand_over(true);
+        lane.taken_by(&first);
+        lane.taken_by(&second);
+        // The line is done with this one before it is taken.
+        lane.taken_by(&noted("gone"));
+        lane.taken_by(&third);
+        // The line's thread takes the second: the first goes before it.
+        second.take();
+        assert_eq!(*held(&log), ["first", "second"]);
+        let probed: Vec<u64> = held(&PROBED).iter().filter(|p| p.0 == lane.list).map(|p| p.1).collect();
+        assert_eq!(probed, (0..10).collect::<Vec<_>>(), "translated by the time it was taken");
+        // The reset takes what is left, once.
+        lane.take_submitted();
+        lane.take_submitted();
+        assert_eq!(*held(&log), ["first", "second", "third"]);
+        assert!(held(&lane.takers).is_empty());
     }
 
     /// Calls written down on several lists at once are carried out, each

@@ -94,6 +94,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         #[cfg(windows)]
         if crate::host::late() {
             drop(waiters);
+            // What the title's queues were given goes to the card first
+            // (`FATALITY_ASYNC_SUBMIT`; nothing without it).
+            crate::queue::before_sync();
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

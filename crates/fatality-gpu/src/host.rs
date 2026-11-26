@@ -159,6 +159,22 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    let object = Retired(Box::new(object));
+    // With the line of submissions (`FATALITY_ASYNC_SUBMIT=1`) the
+    // submissions in it may use it too: it waits until they have been
+    // begun, then for those running (avatarmanz/VIctory-7900XTX, GPL-3.0,
+    // has it wait for them as well).
+    if crate::queue::line_on() {
+        if let Err(now) = crate::queue::after_line(Box::new(move || retire_begun(object))) {
+            now();
+        }
+        return;
+    }
+    retire_begun(object);
+}
+
+/// [`retire`] once nothing the title submitted is left to begin.
+fn retire_begun(object: Retired) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
@@ -169,7 +185,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((started, object));
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -4089,6 +4105,9 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // Behind what the title's queues were given before it
+        // (`FATALITY_ASYNC_SUBMIT`; nothing without it).
+        crate::queue::before_sync();
         let _ = self.submit(runs, false);
     }
 
@@ -6529,6 +6548,9 @@ impl Meter {
         // List calls written down and translated by threads of ours
         // (`FATALITY_THIN=1`; after avatarmanz/VIctory-7900XTX, GPL-3.0).
         crate::list::thin_line(frames);
+        // Submissions prepared by a thread of ours (`FATALITY_ASYNC_SUBMIT=1`;
+        // after avatarmanz/VIctory-7900XTX, GPL-3.0).
+        crate::queue::behind_line(frames);
         crate::indirect::line(frames);
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);

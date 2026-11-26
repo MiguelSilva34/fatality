@@ -632,6 +632,37 @@ pub(crate) fn settle(lists: &[This]) {
     }
 }
 
+/// Whether lists write their calls down (`FATALITY_THIN=1`).
+#[cfg(windows)]
+pub(crate) fn thin_on() -> bool {
+    thin::on()
+}
+
+/// What the line of submissions takes the host sides of written-down lists
+/// with (`crate::queue::behind`, `FATALITY_ASYNC_SUBMIT=1`).
+#[cfg(windows)]
+pub(crate) use thin::Taken;
+
+/// The submitted `lists`, written down, go into the line of submissions
+/// untranslated; `taker` takes them before a reset ([`thin::submitted`]).
+#[cfg(windows)]
+pub(crate) fn thin_submitted(lists: &[This], taker: &std::sync::Arc<dyn Taken>) {
+    thin::submitted(lists, taker);
+}
+
+/// Returns once the lists of a submission in the line are translated, the
+/// calling thread translating what is left ([`thin::finish`]).
+#[cfg(windows)]
+pub(crate) fn finish(lists: &[This]) {
+    thin::finish(lists);
+}
+
+/// Takes the submissions of `lists` older than `me` ([`thin::take_before`]).
+#[cfg(windows)]
+pub(crate) fn take_before(lists: &[This], me: *const ()) {
+    thin::take_before(lists, me);
+}
+
 /// The frame line of [`thin`] (nothing when it is off).
 #[cfg(windows)]
 pub(crate) fn thin_line(frames: f64) {
