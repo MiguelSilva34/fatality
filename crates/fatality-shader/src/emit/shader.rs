@@ -12,6 +12,33 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// The bytes of payload a translated mesh shader declares and never reads
+/// while [`mesh_launch`] is on. The host then puts an amplification shader
+/// of its own in front of it (the launch of an indirect mesh record,
+/// `fatality-gpu`'s `launch`; Kelvaroq 0041, GPL-3.0), whose payload must
+/// have the size the mesh shader declares: a mesh shader that declares none
+/// is refused with one (the RTX 5080's driver returns `E_INVALIDARG`), and
+/// one that declares a payload is still taken without an amplification
+/// shader.
+pub const MESH_PAYLOAD_BYTES: u32 = 4;
+/// The register space the host's amplification shader binds in (`b0`,
+/// `t0`, `u0`): no translated shader binds there.
+pub const LAUNCH_SPACE: u32 = 9;
+
+/// Whether indirect mesh records are launched by the host's amplification
+/// stage (`FATALITY_MESH_LAUNCH=1`; off by default). Read here so that the
+/// payload the mesh shaders declare ([`mesh_payload_bytes`]) and the stage
+/// `fatality-gpu` puts in front of them come from the one switch.
+pub fn mesh_launch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FATALITY_MESH_LAUNCH").is_some_and(|v| v == "1"))
+}
+
+/// The payload bytes a translated mesh shader declares: [`MESH_PAYLOAD_BYTES`]
+/// with [`mesh_launch`], else none, as before the launch stage.
+pub fn mesh_payload_bytes() -> u32 {
+    if mesh_launch() { MESH_PAYLOAD_BYTES } else { 0 }
+}
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -713,7 +740,8 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        // 0 unless the launch stage is on (Kelvaroq 0041).
+                        mesh_payload_bytes(),
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];

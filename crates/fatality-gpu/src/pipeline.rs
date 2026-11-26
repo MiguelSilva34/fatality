@@ -61,6 +61,21 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Its result gets the ambient light ([`crate::ambient::PROGRAM`]).
+    #[cfg(windows)]
+    pub(crate) resolves_light: bool,
+    /// It writes the title's reflections for the last time in a frame
+    /// ([`crate::ambient::REFLECTED`]).
+    #[cfg(windows)]
+    pub(crate) ends_reflections: bool,
+    /// It injects ray results into the probes' radiance
+    /// ([`crate::ambient::INJECT`]).
+    #[cfg(windows)]
+    pub(crate) injects_light: bool,
+    /// Its dispatches clear what it writes instead of running
+    /// ([`crate::ambient::zero_out`]).
+    #[cfg(windows)]
+    pub(crate) zeroed: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -111,6 +126,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
+                #[cfg(windows)]
+                resolves_light: crate::ambient::holds(bytes, crate::ambient::PROGRAM),
+                #[cfg(windows)]
+                ends_reflections: crate::ambient::holds(bytes, crate::ambient::REFLECTED),
+                #[cfg(windows)]
+                injects_light: crate::ambient::holds(bytes, crate::ambient::INJECT),
+                #[cfg(windows)]
+                zeroed: crate::ambient::zero_out(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -424,6 +447,13 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Whether dispatches of `this` clear what it writes instead of running
+/// ([`crate::ambient::zero_out`]).
+#[cfg(windows)]
+pub(crate) fn zeroed(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| s.zeroed)
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]

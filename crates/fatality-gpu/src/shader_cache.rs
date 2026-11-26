@@ -76,6 +76,13 @@ fn build() -> &'static [u8; 32] {
                 }
                 // And which clean-up passes ran over the translated code.
                 bytes.extend_from_slice(&fatality_shader::emit::shader_opt().to_le_bytes());
+                // The payload mesh shaders declare for the launch stage
+                // (`FATALITY_MESH_LAUNCH=1`, Kelvaroq 0041): only with the
+                // switch, so the key without it is the one from before.
+                if fatality_shader::emit::mesh_launch() {
+                    bytes.extend_from_slice(b"mesh payload=");
+                    bytes.extend_from_slice(&fatality_shader::emit::mesh_payload_bytes().to_le_bytes());
+                }
                 *blake3::hash(&bytes).as_bytes()
             }
             Err(e) => {

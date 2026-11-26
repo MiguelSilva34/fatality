@@ -1669,6 +1669,10 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        if crate::pipeline::zeroed(self.pipeline as This) {
+            self.zero_outputs(list);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1716,6 +1720,107 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if self.ambient(list, p) {
+            self.ours_bound();
+        }
+    }
+
+    /// Our own pass set its pipeline, root signature and heaps on `list`:
+    /// the next draw or dispatch sets the title's again (root arguments are
+    /// set by every one anyway).
+    fn ours_bound(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+    }
+
+    /// The view the bound compute tables hold for `kind` at `(slot,
+    /// offset)` (root parameter and dword in its table) of `stage`.
+    fn compute_view(
+        &self,
+        stage: &crate::pipeline::host::Stage,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<crate::descriptor::View> {
+        stage.translated().used.iter().find(|u| {
+            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        crate::descriptor::view(table + u64::from(offset) * 4)
+    }
+
+    /// After a dispatch of `p`: the ambient light, if it is the program that
+    /// resolves the indirect light, or the reflections held to it, if it
+    /// writes them last ([`crate::ambient`]). Whether our pass was recorded.
+    fn ambient(&self, list: &HostList, p: &HostPipeline) -> bool {
+
+        let Some(stage) = p
+            .stages
+            .first()
+            .filter(|s| s.shader.resolves_light || s.shader.ends_reflections)
+        else {
+            return false;
+        };
+        if !stage.shader.resolves_light {
+            return match self.compute_view(stage, ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                Some(View::Unordered(r, ..)) if r != 0 => crate::ambient::hold(list, r as This),
+                _ => false,
+            };
+        }
+        let light = match self.compute_view(stage, ResourceType::Uav, crate::ambient::LIGHT) {
+            Some(View::Unordered(r, ..)) if r != 0 => r,
+            _ => {
+                once!("no ambient light: the resolve's tables are other ones");
+                return false;
+            }
+        };
+        let depth = match self.compute_view(stage, ResourceType::Srv, crate::ambient::DEPTH) {
+            Some(View::Shader(r, _)) if r != 0 => Some(r as This),
+            _ => None,
+        };
+        crate::ambient::raise(list, light as This, depth)
+    }
+
+    /// Instead of a dispatch of a program in `FATALITY_ZERO_OUT`
+    /// ([`crate::ambient::zero_out`]): every texture it writes through its
+    /// tables cleared to zero, and the probes' radiance given the ambient
+    /// light if it is the program that injects it.
+    fn zero_outputs(&mut self, list: &HostList) {
+
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let Some(stage) = p.stages.first() else {
+            return;
+        };
+        let mut ours = false;
+        let mut injected = None;
+        for u in stage.translated().used.iter() {
+            if u.kind != ResourceType::Uav || u.root != RootType::Table {
+                continue;
+            }
+            let Some(view) = self.compute_view(stage, u.kind, (u.slot, u.table_offset_dwords)) else {
+                continue;
+            };
+            if !crate::descriptor::host::is_texture_view(&view) {
+                continue;
+            }
+            readable(list, ResourceType::Uav, &view);
+            ours |= crate::ambient::clear(list, &view);
+            if stage.shader.injects_light && (u.slot, u.table_offset_dwords) == crate::ambient::INJECTED {
+                injected = Some(view);
+            }
+        }
+        if let Some(View::Unordered(r, ..)) = injected
+            && r != 0
+        {
+            ours |= crate::ambient::raise(list, r as This, None);
+        }
+        if ours {
+            self.ours_bound();
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -1804,6 +1909,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // The launch stage (`FATALITY_MESH_LAUNCH=1`, Kelvaroq 0041,
+        // GPL-3.0): only its pipelines have one, so without the switch this
+        // is `None` and the draw is the plain `DispatchMesh` of before.
+        let launch = crate::launch::on()
+            .then(|| crate::pipeline::host_pipeline(self.pipeline as This))
+            .flatten()
+            .and_then(|p| p.launch.as_ref());
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -1812,8 +1924,15 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    // With the launch stage the count goes to it as a root
+                    // constant (`crate::launch`).
+                    match launch {
+                        Some(launch) => {
+                            crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(x));
+                        }
+                        // SAFETY: an open list with everything set.
+                        None => unsafe { l6.DispatchMesh(x, 1, 1) },
+                    }
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -2272,6 +2391,10 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
+        if kind == 2 && crate::pipeline::zeroed(self.pipeline as This) {
+            self.zero_outputs(list);
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
@@ -2348,6 +2471,42 @@ impl State {
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (FATALITY_MESH_TEST=skip)");
             return false;
+        }
+        // One mesh record of a pipeline with the launch stage: the draw
+        // reads it itself (`crate::launch`), no clamp of ours before it
+        // (Kelvaroq 0041, GPL-3.0; only with `FATALITY_MESH_LAUNCH=1`, the
+        // only way a pipeline gets the stage). It comes before the windows:
+        // a record the stage takes needs no clamp, in a window or not.
+        if kind == MESH
+            && max == 1
+            && count.is_none()
+            && let Some(launch) = &p.launch
+        {
+            let offset = args.offset(arguments);
+            if !offset.is_multiple_of(4) {
+                why("a mesh record not 4-byte aligned");
+                return false;
+            }
+            self.window = None;
+            args.refresh(list, arguments, len);
+            if !self.prepare_for(list, false, true) {
+                why("prepare failed");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false));
+            // SAFETY: a live buffer.
+            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            list.keep(&args.buffer);
+            self.mesh_scissor(list, true);
+            let launched = crate::launch::record(list, launch.roots, crate::launch::Launch::Record(record));
+            self.mesh_scissor(list, false);
+            if !launched {
+                why("no budget for the launch");
+                return false;
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
@@ -2456,6 +2615,21 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // A mesh call the launch stage does not take (a count buffer, more
+        // than one record): the same pipeline without the stage.
+        if kind == MESH
+            && let Some(launch) = &p.launch
+        {
+            let Some(plain) = launch.plain() else {
+                why("no host pipeline without the launch stage");
+                return false;
+            };
+            // SAFETY: an open list and a live pipeline of the same root
+            // signature.
+            unsafe { list.list.SetPipelineState(plain) };
+            self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
+            list.keep(plain);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -2483,6 +2657,9 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if self.ambient(list, p) {
+                self.ours_bound();
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

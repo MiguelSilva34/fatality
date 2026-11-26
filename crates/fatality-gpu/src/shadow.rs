@@ -41,7 +41,7 @@ pub(crate) struct Shadow {
     view: std::sync::atomic::AtomicBool,
     /// Copies in the card's memory: the 64 KiB pieces of title memory
     /// (address >> 16) the card has been seen to write ([`Shadow::card_seen`]).
-    seen: Mutex<std::collections::HashSet<u64>>,
+    seen: Mutex<std::collections::HashMap<u64, u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1323,12 +1323,15 @@ mod wide_tests {
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
-/// compared, changed runs put in, and their bytes.
-static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// compared, changed runs put in, and their bytes; then why a merge gave
+/// up, the flights settled instead: a copy not write-watched, no journal
+/// or kernel answer for the range, more changed runs than the cap, no
+/// snapshot to merge into (counters of Kelvaroq 0042, GPL-3.0).
+static MERGED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`MERGED`], taken.
-pub(crate) fn merged_stats() -> [u64; 3] {
-    [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
+pub(crate) fn merged_stats() -> [u64; 7] {
+    [0, 1, 2, 3, 4, 5, 6].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
@@ -1662,17 +1665,35 @@ impl Shadow {
             return;
         }
         let (from, to) = ((self.start + at as u64) >> 16, (self.start + (at + n - 1) as u64) >> 16);
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).extend(from..=to);
+        let frame = crate::frame::current();
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for piece in from..=to {
+            seen.insert(piece, frame);
+        }
     }
 
     /// Whether the card has been seen to write a 64 KiB piece of title
-    /// memory that `[address, address + len)` touches.
+    /// memory that `[address, address + len)` touches, within the last
+    /// [`seen_frames`] frames (`FATALITY_FETCH_AHEAD_FRAMES`).
     pub(crate) fn card_seen(&self, address: u64, len: u64) -> bool {
         if len == 0 {
             return false;
         }
+        let window = seen_frames();
+        let now = crate::frame::current();
         let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        ((address >> 16)..=((address + len - 1) >> 16)).any(|piece| seen.contains(&piece))
+        ((address >> 16)..=((address + len - 1) >> 16))
+            .any(|piece| seen.get(&piece).is_some_and(|&at| window == 0 || at + window >= now))
+    }
+
+    /// Whether the card has ever been seen to write a piece that
+    /// `[address, address + len)` touches.
+    pub(crate) fn card_ever_seen(&self, address: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        ((address >> 16)..=((address + len - 1) >> 16)).any(|piece| seen.contains_key(&piece))
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2279,6 +2300,7 @@ impl Shadow {
             return false;
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            MERGED[3].fetch_add(1, Ordering::Relaxed);
             return true;
         }
         let base = start / PAGE;
@@ -2291,6 +2313,7 @@ impl Shadow {
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                MERGED[4].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
             let stale: Vec<usize> = {
@@ -2330,6 +2353,7 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = changed_runs(title, held);
                     if runs.len() > *runs_left {
+                        MERGED[5].fetch_add(1, Ordering::Relaxed);
                         return true;
                     }
                     *runs_left -= runs.len();
@@ -2341,6 +2365,7 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
+                        MERGED[6].fetch_add(1, Ordering::Relaxed);
                         return true;
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
@@ -3323,5 +3348,21 @@ fn sweep_frames() -> u64 {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
         std::env::var("FATALITY_VIEW_SWEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// How many frames a piece the card wrote counts as one it writes
+/// (`FATALITY_FETCH_AHEAD_FRAMES`, 0 for ever): the pieces fetched ahead
+/// ([`Shadow::card_seen`]). Every piece the card ever wrote was fetched
+/// ahead each frame, 1.2 GB a frame over the bus for 5 MB that differed
+/// (run newC); a piece written again after its window is fetched the exact
+/// way, with one more wait for the card.
+pub(crate) fn seen_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("FATALITY_FETCH_AHEAD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
     })
 }

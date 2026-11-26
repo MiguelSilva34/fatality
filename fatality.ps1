@@ -82,7 +82,27 @@ if (-not $Slow) {
     # copies, not the shaders, keeping the card busy.
     # RTX 5080, same scene: 7.2-7.4 FPS without, 9.1 with it.
     $env:FATALITY_FETCH_AHEAD_SEEN = '1'
+    # Of those, only the pieces written in the last 30 frames: 1.2 GB a
+    # frame over the bus came down to 0.5 GB (5 MB of it differed); the card
+    # about 80% busy before, 65-69% with it. Same frame rate (the title's
+    # recording threads set it now), less for the card to do.
+    $env:FATALITY_FETCH_AHEAD_FRAMES = '30'
+    # Single indirect mesh draws launched by the card through an
+    # amplification stage (Kelvaroq 0041): no clamp pass of ours and no full
+    # wait before each of the ~3,400 a frame. RTX 5080, same scene: 8.8 FPS
+    # without, 10.1 with it (up to 10.8); the picture checked in captures.
+    $env:FATALITY_MESH_LAUNCH = '1'
 }
+
+# The ray-traced light does not run: the program that would put its stale
+# buffers into the light probes (rainbow glitter) clears its output instead,
+# and an ambient light stands in for the missing bounce light (no more black
+# shadows; FATALITY_AMBIENT=off for the title's own). Reflections are kept
+# (clearing CS_CombinedReflections too left clothes and skin flat and nearly
+# black), held to at most the ambient light's level: unheld they showed
+# black blotches on walls (runs capB-capD).
+$env:FATALITY_ZERO_OUT = 'CS_ScreenProbes_Inject'
+$env:FATALITY_AMBIENT_REFLECT = '1'
 
 # Copies each page of shared memory again every 60 frames: the game writes
 # some of it through other addresses, which left walls and ceilings missing

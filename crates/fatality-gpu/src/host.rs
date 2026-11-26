@@ -2194,6 +2194,52 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, true)
 }
 
+/// Whether a fill of upload memory from `[src, src + len)`, which a
+/// flight's shaders may write, need not wait for the flights: with
+/// `FATALITY_FILL_UNSEEN=1`, when it lies in a host copy in the card's
+/// memory and the card was never seen to write its 64 KiB pieces (as
+/// `FATALITY_FETCH_AHEAD_SEEN` fetches only those). The flights declare the
+/// title's whole heap buffer (174 MB) as written; a 480-byte fill of
+/// constants from it settled them once a frame, the submitting thread
+/// standing 28 ms for the card (run amb1).
+/// shortcut: a piece the card writes for the first time is read as the
+/// title left it, once.
+/// `FATALITY_FILL_UNSEEN=2`: the card not seen to write there within the
+/// last `FATALITY_FETCH_AHEAD_FRAMES` frames (as fetched ahead), rather
+/// than ever.
+fn fill_unseen(src: usize, len: usize) -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("FATALITY_FILL_UNSEEN").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 0,
+    });
+    if mode == 0 {
+        return false;
+    }
+    // `3`, for measuring only: no fill or copy from a host copy in the
+    // card's memory waits (what the card wrote there reaches them a
+    // submission late).
+    if mode == 3
+        && crate::shadow::find(src as u64, len as u64).is_some_and(|s| s.card_sides().is_some())
+    {
+        FILLS_UNSEEN.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let (at, n) = (src as u64, len as u64);
+    let unseen = crate::shadow::find(at, n).is_some_and(|s| {
+        s.card_sides().is_some() && !if mode == 2 { s.card_seen(at, n) } else { s.card_ever_seen(at, n) }
+    });
+    if unseen {
+        FILLS_UNSEEN.fetch_add(1, Ordering::Relaxed);
+    }
+    unseen
+}
+
+/// Fills [`fill_unseen`] let through since the last frame line.
+pub(crate) static FILLS_UNSEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
@@ -2205,7 +2251,12 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
-                    if touches(written, src, src + len) || touches(written, dst, dst + len) {
+                    // A source the card never wrote reads as a fill does
+                    // ([`fill_unseen`]: 20 KB from the title's heap buffer
+                    // settled the flights once a frame, run newC); a
+                    // destination flights may write still waits.
+                    let src_hit = touches(written, src, src + len) && !fill_unseen(src, len);
+                    if src_hit || touches(written, dst, dst + len) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             // Diagnostics: which copies settle the flights.
@@ -2234,7 +2285,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 &Step::Fill(_, src, len) => {
-                    if touches(written, src, src + len) {
+                    if touches(written, src, src + len) && !fill_unseen(src, len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             // Diagnostics: which fills settle the flights.
@@ -2641,6 +2692,11 @@ fn late_line(frames: f64) {
     }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
+        "fills of upload memory and title buffer copies not waited for, the card never seen to write what they read \
+         (FATALITY_FILL_UNSEEN=1): {:.1} per frame",
+        FILLS_UNSEEN.swap(0, Ordering::Relaxed) as f64 / frames
+    );
+    tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, the card had run them {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
@@ -2699,10 +2755,14 @@ fn late_line(frames: f64) {
         );
     }
     if late_exact() {
-        let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        // Why merges gave up, too (Kelvaroq 0042, GPL-3.0).
+        let [pages, runs, bytes, unwatched, unasked, capped, unsnapped] =
+            crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (FATALITY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
+             {runs:.0} changed runs, {:.2} MB; given up for the flights to be settled: {unwatched:.1} copies not \
+             write-watched, {unasked:.1} ranges no journal or kernel answered, {capped:.1} over the cap of 512 changed \
+             runs a submission, {unsnapped:.1} copies with no snapshot",
             bytes / (1 << 20) as f64
         );
     }
@@ -5913,10 +5973,145 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if plain_copy() {
+        // SAFETY: the destination is mapped writable memory of `len` bytes;
+        // a source page that is not there stops the copy ([`copy_plain`]).
+        return unsafe { copy_plain(dst, src, len) } == 0;
+    }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
     unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+}
+
+/// Whether title memory is copied in our own process by one `rep movsb`
+/// ([`copy_plain`]) instead of through the kernel (`ReadProcessMemory`,
+/// which attaches to the process and maps the pages each call): 18-21 ms a
+/// frame of "moves" on the submitting thread (runs oldC, newC). Kelvaroq
+/// patch 0044 and victory-fork #1032 do the same (copy-back 20 ms less).
+/// `FATALITY_COPY_PLAIN=0` reads through the kernel, as before.
+fn plain_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("FATALITY_COPY_PLAIN").is_none_or(|v| v != "0");
+        if on {
+            use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+            // SAFETY: a handler that only acts on a fault of our own copy
+            // instruction, registered once.
+            unsafe { AddVectoredExceptionHandler(1, Some(on_copy_fault)) };
+        }
+        on
+    })
+}
+
+// `fatality_copy_plain(dst, src, len)`: copies with one `rep movsb` and
+// returns the bytes left (0: all copied). A fault on a page that is not
+// there stops the instruction where it stands (its registers say how far
+// it got): [`on_copy_fault`] resumes after it, and what is left is returned.
+std::arch::global_asm!(
+    ".globl fatality_copy_plain",
+    "fatality_copy_plain:",
+    "push rsi",
+    "push rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    ".globl fatality_copy_plain_movsb",
+    "fatality_copy_plain_movsb:",
+    "rep movsb",
+    "mov rax, rcx",
+    "pop rdi",
+    "pop rsi",
+    "ret",
+);
+
+unsafe extern "C" {
+    fn fatality_copy_plain(dst: *mut u8, src: *const u8, len: usize) -> usize;
+    static fatality_copy_plain_movsb: u8;
+}
+
+/// [`fatality_copy_plain`]: the bytes left uncopied.
+///
+/// # Safety
+/// `dst` is writable memory of `len` bytes.
+unsafe fn copy_plain(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: the caller vouches for the destination; faults on the source
+    // end the copy ([`on_copy_fault`]).
+    unsafe { fatality_copy_plain(dst, src, len) }
+}
+
+/// A fault of [`fatality_copy_plain`]'s `rep movsb`: on reading a page that
+/// is not there, or on writing one that is not mapped (not one we guard
+/// read-only, which the write watch's handler opens), the copy stops and
+/// returns what is left. Anything else goes on to the other handlers.
+unsafe extern "system" fn on_copy_fault(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    };
+    // SAFETY: the system passes the exception being dispatched.
+    let (r, ctx) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    let at = &raw const fatality_copy_plain_movsb as u64;
+    if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || ctx.Rip != at {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const WRITE: usize = 1;
+    if r.ExceptionInformation[0] == WRITE && guarded_readonly(r.ExceptionInformation[1]) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Past the two bytes of `rep movsb`: RCX holds what is left.
+    ctx.Rip += 2;
+    EXCEPTION_CONTINUE_EXECUTION
+}
+
+#[cfg(test)]
+mod copy_plain_tests {
+    /// A copy that runs into a page that is not there stops there: what
+    /// came before is copied, the rest is reported left.
+    #[test]
+    fn a_missing_page_stops_the_copy() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if !super::plain_copy() {
+            return;
+        }
+        const PAGE: usize = 4096;
+        // SAFETY: two pages reserved, the first committed; released below.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!p.is_null());
+        // SAFETY: the first page of our reservation.
+        unsafe { VirtualAlloc(p.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        // SAFETY: the committed page.
+        unsafe { std::ptr::write_bytes(p, 7, PAGE) };
+        let mut out = vec![0u8; 2 * PAGE];
+        // SAFETY: `out` holds the length; the source's second page faults.
+        let left = unsafe { super::copy_plain(out.as_mut_ptr(), p, 2 * PAGE) };
+        assert_eq!(left, PAGE);
+        assert!(out[..PAGE].iter().all(|&b| b == 7));
+        assert!(!super::read(p, out.as_mut_ptr(), 2 * PAGE));
+        assert!(super::read(p, out.as_mut_ptr(), PAGE));
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// Whether `at` is committed read-only memory (a block the write watch
+/// guards), whose write fault is its handler's.
+fn guarded_readonly(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) };
+    n != 0 && m.State == MEM_COMMIT && m.Protect & PAGE_READONLY != 0
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -6175,6 +6370,11 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
         );
         late_line(frames);
+        // Mesh draws the launch stage took (`FATALITY_MESH_LAUNCH=1`), and
+        // the indirect calls still clamped by a pass of ours (Kelvaroq 0041
+        // and 0042, GPL-3.0): each prints nothing when it has nothing.
+        crate::launch::line(frames);
+        crate::indirect::line(frames);
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         {

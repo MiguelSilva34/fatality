@@ -72,9 +72,12 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // View memory the guards hold cannot be write-watched: a run holding
+    // some failed and was asked again by halves, every half that held some
+    // failing too. It is left to `writes`, which asks the guards.
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1)
+        .filter(|r| r.0 < r.1 && !known_view(r.0))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -191,6 +194,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if known_view(start) {
+            continue;
+        }
         if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
             j.ahead.push((first, last));
         }
@@ -264,6 +270,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         )
     } != 0;
     if failed {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WatchFailed, 1);
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -333,17 +341,28 @@ pub(crate) fn writes_view(
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // View memory the guards already hold cannot be write-watched: the
+    // kernel asking would only fail, and copies of it are refreshed many
+    // times a frame (victory-fork #670: 3,879 failed askings a frame down
+    // to 264).
+    let known = guarded && known_view(first * PAGE);
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
+    let failed = known
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
+    #[cfg(feature = "diagnostics")]
+    if failed {
+        use crate::copystat::{C, add};
+        add(if known { C::WatchKnownView } else { C::WatchFailed }, 1);
+    }
     let guarded = if failed {
         count = 0;
         if !guarded {
@@ -384,6 +403,20 @@ pub(crate) fn writes_view(
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
+/// Whether the block holding `start` is view memory the guards already
+/// hold (read-only by our hand, or noted absent): asking the kernel's write
+/// watch about it can only fail. `FATALITY_VIEW_ASK=1` asks the kernel
+/// anyway, as before. From victory-fork #670 (GPL-3.0-or-later).
+fn known_view(start: usize) -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ASK.get_or_init(|| std::env::var_os("FATALITY_VIEW_ASK").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let g = guards();
+    let block = start / BLOCK;
+    g.protected.contains(&block) || g.absent.contains(&block)
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: BTreeSet<usize>,
@@ -392,12 +425,21 @@ struct Guards {
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
+    /// Of those, the ones in a placeholder ([`parks`]): only the runtime's
+    /// mapping fills a placeholder, and it tells of it
+    /// ([`title_memory_remapped`]), so they are not asked about again until
+    /// then. Asking Windows about every absent block at every asking was
+    /// ~88,000 questions a frame in the first room (victory-fork #812:
+    /// guards 20 ms down to 7-8 ms of the submitting thread's frame on an
+    /// RTX 5080).
+    parked: BTreeSet<usize>,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
     absent: BTreeSet::new(),
+    parked: BTreeSet::new(),
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -435,7 +477,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
     let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
+    if clean.len() + g.parked.range(first..last).count() == last - first {
         // Nothing written, mapped or new since the range was last taken.
         return Some(written);
     }
@@ -446,7 +488,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             next_clean += 1;
         }
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
-        let mut open = block < last && !is_clean;
+        let mut open = block < last && !is_clean && !g.parked.contains(&block);
         if open && g.absent.contains(&block) {
             // Ordinary commits need no runtime mapping notification. Reuse
             // this asking's query for the following blocks in the same region.
@@ -549,8 +591,82 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             note(g, block, block + 1);
         } else if block < uncommitted_end(block) {
             g.absent.insert(block);
+            if parks() && in_placeholder(block) {
+                g.parked.insert(block);
+            }
         }
     }
+}
+
+/// Whether absent blocks in placeholders are parked ([`Guards::parked`]):
+/// `FATALITY_PARK=0` asks Windows about them at every asking, as before.
+/// Only where Windows tells placeholders apart (asked once, of one of our
+/// own; Wine may not).
+fn parks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FATALITY_PARK").is_none_or(|v| v != "0") && placeholders_told()
+    })
+}
+
+/// Whether [`in_placeholder`] knows a placeholder of our own.
+fn placeholders_told() -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2, VirtualFree,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a fresh placeholder of one block, released at once.
+    let p = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            BLOCK,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    } as usize;
+    if p == 0 {
+        return false;
+    }
+    let told = in_placeholder(p / BLOCK);
+    // SAFETY: our own placeholder, known to nothing else.
+    unsafe { VirtualFree(p as _, 0, MEM_RELEASE) };
+    if !told {
+        tracing::info!("Windows does not tell placeholders apart here: absent view blocks are asked about at every asking");
+    }
+    told
+}
+
+/// Whether `block` lies in a placeholder: the region flag after Private,
+/// MappedDataFile, MappedImage, MappedPageFile, MappedPhysical,
+/// DirectMapped, SoftwareEnclave and PageSize64K (the SDK calls these bits
+/// reserved; the kernel fills them from Windows 10 1803 on). `VirtualQuery`
+/// tells a placeholder from an ordinary reservation by nothing. From
+/// victory-fork #812 (GPL-3.0-or-later).
+fn in_placeholder(block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PLACEHOLDER: u32 = 1 << 8;
+    // SAFETY: plain data filled in by the query.
+    let mut info: WIN32_MEMORY_REGION_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size; the returned size is
+    // optional. Free memory fails the query: no placeholder.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            (block * BLOCK) as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    // SAFETY: the flags word of the union, filled in by the query.
+    ok && unsafe { info.Anonymous.Flags } & PLACEHOLDER != 0
 }
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
@@ -664,6 +780,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
+        g.parked.remove(&block);
     }
     let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {

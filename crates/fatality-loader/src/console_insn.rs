@@ -97,6 +97,48 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Rewrites the `len` bytes of a wait at `rip` as `head` and NOPs, in one
+/// atomic store of the aligned eight bytes holding them, so that another
+/// thread at the same instruction sees either all of the old bytes or all of
+/// the new; left as it is (emulated) if the instruction crosses eight bytes.
+fn patch_wait(rip: usize, len: usize, head: &[u8]) {
+    use std::sync::atomic::AtomicU64;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("FATALITY_PATCH_WAITS").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let base = rip & !7;
+    let at = rip - base;
+    if len == 0 || at + len > 8 || head.len() > len {
+        return;
+    }
+    let mut old = 0u32;
+    // SAFETY: the instruction's own aligned word, made writable for the store
+    // and given its protection back; the store is atomic.
+    unsafe {
+        if VirtualProtect(base as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return;
+        }
+        let word = &*(base as *const AtomicU64);
+        let was = word.load(Relaxed);
+        let mut bytes = was.to_le_bytes();
+        for (k, b) in bytes[at..at + len].iter_mut().enumerate() {
+            *b = head.get(k).copied().unwrap_or(0x90);
+        }
+        if word.compare_exchange(was, u64::from_le_bytes(bytes), Relaxed, Relaxed).is_ok() {
+            PATCHED.fetch_add(1, Relaxed);
+        }
+        VirtualProtect(base as *const _, 8, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), base as *const _, 8);
+    }
+}
+
+/// Waits rewritten in place ([`patch_wait`]) since the start.
+static PATCHED: AtomicU64 = AtomicU64::new(0);
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -149,8 +191,18 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 }
             }
         }
-        ConsoleOnly::Monitorx => {}
-        ConsoleOnly::Mwaitx => std::hint::spin_loop(),
+        // A wait on a written line, skipped: the title's loop around it looks
+        // at its condition again. Rewritten in place as the same skip, done
+        // by the processor (`pause`, then nothing): the loops waited in
+        // them about 280,000 times a second, an exception each
+        // (`FATALITY_PATCH_WAITS=0` keeps emulating them).
+        ConsoleOnly::Monitorx => {
+            patch_wait(rip, len, &[]);
+        }
+        ConsoleOnly::Mwaitx => {
+            std::hint::spin_loop();
+            patch_wait(rip, len, &[0xF3, 0x90]);
+        }
         ConsoleOnly::Clzero => {
             // with an address-size prefix (0x67) the line is at EAX, zero-extended
             let a32 = code[..len - 3].contains(&0x67);
@@ -242,7 +294,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             emulated,
             asked = ASKED.load(Relaxed),
             zeroed_mb = ZEROED.load(Relaxed) >> 20,
-            "console CPU instructions emulated so far, the times Windows was asked about memory for them, and what clzero loops zeroed"
+            waits_rewritten = PATCHED.load(Relaxed),
+            "console CPU instructions emulated so far, the times Windows was asked about memory for them, what clzero loops zeroed, and waits rewritten in place"
         );
     }
     CONTINUE_EXECUTION

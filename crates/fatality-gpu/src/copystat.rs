@@ -129,6 +129,12 @@ pub(crate) enum C {
     IndirectBounded,
     /// Bytes of view memory copied again by the sweep (`shadow`).
     Swept,
+    /// Write-watch askings that failed in the kernel (the range is not
+    /// write-watched: view memory, or across two reservations).
+    WatchFailed,
+    /// Askings not made because the range starts in view memory the guards
+    /// already hold (`watch::known_view`).
+    WatchKnownView,
 }
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -1115,6 +1121,12 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
     tracing::info!("view memory copied again by the sweep per frame: {:.1} MB", mb(c[C::Swept as usize]));
+    tracing::info!(
+        "write-watch askings per frame that failed in the kernel: {:.0}; not made because the range \
+         is known guarded view memory: {:.0} (FATALITY_VIEW_ASK=1 asks the kernel anyway)",
+        c[C::WatchFailed as usize],
+        c[C::WatchKnownView as usize],
+    );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
     // recording thread did.

@@ -42,6 +42,283 @@ pub fn dump_stacks_on_schedule() {
     });
 }
 
+/// `FATALITY_SAMPLE=<start>,<seconds>[,<every ms>]`: from `start` seconds
+/// on, for `seconds`, every thread's stack is read every few milliseconds;
+/// then the functions of our own executable that the samples found running
+/// (inclusive: anywhere on the stack; exclusive: at the top) are printed,
+/// most first, with the part of all samples each holds. A profiler with
+/// nothing to install: where the title's recording threads spend their
+/// time in our list calls.
+pub fn sample_on_schedule() {
+    let Ok(spec) = std::env::var("FATALITY_SAMPLE") else {
+        return;
+    };
+    let v: Vec<f64> = spec.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+    let (start, seconds) = match v[..] {
+        [a, b, ..] => (a, b),
+        _ => return,
+    };
+    let every = v.get(2).copied().unwrap_or(4.0).max(0.5);
+    let began = std::time::Instant::now();
+    let _ = std::thread::Builder::new().name("fatality-sampler".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs_f64(start.max(0.0)).saturating_sub(began.elapsed()));
+        sample_for(seconds, every);
+    });
+}
+
+fn sample_for(seconds: f64, every_ms: f64) {
+    use std::collections::HashMap;
+    // SAFETY: plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    let ours = module_range();
+    let mut inclusive: HashMap<u64, u64> = HashMap::new();
+    let mut exclusive: HashMap<u64, u64> = HashMap::new();
+    // The top frame of every sample, ours or not (the title's code, the
+    // system's, the driver's).
+    let mut tops: HashMap<u64, u64> = HashMap::new();
+    let mut samples = 0u64;
+    let mut in_ours = 0u64;
+    let mut frames = Vec::with_capacity(MAX_FRAMES);
+    let mut seen = Vec::with_capacity(MAX_FRAMES);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+    let mut threads = Vec::new();
+    let mut listed = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < end {
+        if listed.elapsed().as_secs() >= 2 {
+            for &(_, h) in &threads {
+                // SAFETY: we opened it.
+                unsafe { CloseHandle(h) };
+            }
+            threads = open_threads(me);
+            listed = std::time::Instant::now();
+        }
+        for &(_, thread) in &threads {
+            frames.clear();
+            sample_thread(thread, &mut frames);
+            if frames.is_empty() {
+                continue;
+            }
+            samples += 1;
+            *tops.entry(frames[0]).or_default() += 1;
+            let in_range = |pc: &u64| ours.0 <= *pc && *pc < ours.1;
+            if let Some(top) = frames.iter().copied().find(in_range) {
+                in_ours += 1;
+                // Exclusive: the innermost frame of ours (time in system
+                // calls is counted to the function of ours that made them).
+                *exclusive.entry(top).or_default() += 1;
+            }
+            seen.clear();
+            for pc in frames.iter().copied().filter(in_range) {
+                if !seen.contains(&pc) {
+                    seen.push(pc);
+                    *inclusive.entry(pc).or_default() += 1;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs_f64(every_ms / 1000.0));
+    }
+    for &(_, h) in &threads {
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(h) };
+    }
+    let names = Symbols::new();
+    let by_name = |counts: &HashMap<u64, u64>, dedupe: bool| {
+        let mut out: HashMap<String, u64> = HashMap::new();
+        // Inclusive counts per address: one sample may hold several
+        // addresses of one function (recursion, inlining); counted once
+        // per address, an upper bound.
+        let _ = dedupe;
+        for (&pc, &n) in counts {
+            *out.entry(names.name(pc)).or_default() += n;
+        }
+        let mut v: Vec<(String, u64)> = out.into_iter().collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        v
+    };
+    let pct = |n: u64| 100.0 * n as f64 / samples.max(1) as f64;
+    eprintln!(
+        "Fatality: sampled {samples} thread stacks over {seconds} s ({in_ours} in our code, {:.1} %)",
+        pct(in_ours)
+    );
+    // The top frames by module, then the busiest top addresses.
+    let mut modules: HashMap<String, u64> = HashMap::new();
+    let mut named: Vec<(String, u64)> = Vec::new();
+    for (&pc, &n) in &tops {
+        let place = if ours.0 <= pc && pc < ours.1 { format!("fatality.exe:{}", names.name(pc)) } else { locate(pc as usize) };
+        let module = place.split(['+', ':']).next().unwrap_or("?").to_owned();
+        *modules.entry(module).or_default() += n;
+        named.push((place, n));
+    }
+    let mut modules: Vec<(String, u64)> = modules.into_iter().collect();
+    modules.sort_by_key(|e| std::cmp::Reverse(e.1));
+    eprintln!("  top frames by module (% of all samples):");
+    for (m, n) in modules.iter().take(15) {
+        eprintln!("    {:5.2} %  {m}", pct(*n));
+    }
+    named.sort_by_key(|e| std::cmp::Reverse(e.1));
+    eprintln!("  busiest top frames:");
+    for (place, n) in named.iter().take(60) {
+        eprintln!("    {:5.2} %  {place}", pct(*n));
+    }
+    eprintln!("  where our code was innermost (exclusive, % of all samples):");
+    for (name, n) in by_name(&exclusive, false).into_iter().take(45) {
+        eprintln!("    {:5.2} %  {name}", pct(n));
+    }
+    eprintln!("  on the stack (inclusive, % of all samples):");
+    for (name, n) in by_name(&inclusive, true).into_iter().take(70) {
+        eprintln!("    {:5.2} %  {name}", pct(n));
+    }
+}
+
+/// Every other thread of the process, opened for sampling.
+fn open_threads(me: u32) -> Vec<(u32, HANDLE)> {
+    // SAFETY: a snapshot of this process's threads.
+    let (process, snapshot) = unsafe { (GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) };
+    let mut out = Vec::new();
+    if snapshot == INVALID_HANDLE_VALUE {
+        return out;
+    }
+    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `snapshot` is open; `entry` is sized.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+            // SAFETY: opens a thread of our own process.
+            let h = unsafe {
+                OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID)
+            };
+            if !h.is_null() {
+                out.push((entry.th32ThreadID, h));
+            }
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(snapshot) };
+    out
+}
+
+/// One thread's frames into `frames` (allocated beforehand).
+fn sample_thread(thread: HANDLE, frames: &mut Vec<u64>) {
+    let mut info = BasicInfo {
+        exit_status: 0,
+        teb: std::ptr::null(),
+        client_id: [0; 2],
+        affinity: 0,
+        priority: 0,
+        base_priority: 0,
+    };
+    // SAFETY: writes `info`, whose layout and size are the system's.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            ThreadBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 || info.teb.is_null() {
+        return;
+    }
+    // SAFETY: the TEB's NT_TIB: stack base at +8, limit at +0x10.
+    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+    // SAFETY: zeroed is a valid CONTEXT.
+    let mut context = Aligned(unsafe { std::mem::zeroed() });
+    context.0.ContextFlags = CONTEXT_FULL_AMD64;
+    // SAFETY: as in `frames_of`: nothing between suspend and resume
+    // allocates (the buffer has its capacity).
+    unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return;
+        }
+        if GetThreadContext(thread, &mut context.0) != 0 {
+            // The title's threads run on stacks of the title's own (not
+            // the ones the TEB names): their bounds from the region the
+            // stack pointer lies in, or the unwind stops at the first frame.
+            let (low, high) = stack_region(context.0.Rsp as usize).unwrap_or((low, high));
+            unwind_into(context.0, low, high, frames);
+        }
+        ResumeThread(thread);
+    }
+}
+
+/// The committed region holding `rsp`: from its allocation's base to the
+/// region's end.
+fn stack_region(rsp: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(rsp as *const _, &mut m, size_of_val(&m)) };
+    (n != 0 && m.State == MEM_COMMIT)
+        .then(|| (m.AllocationBase as usize, (m.BaseAddress as usize).saturating_add(m.RegionSize)))
+}
+
+/// The address range of our own executable.
+fn module_range() -> (u64, u64) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: our own module; plain queries.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let mut info: MODULEINFO = std::mem::zeroed();
+        if GetModuleInformation(GetCurrentProcess(), module, &mut info, size_of::<MODULEINFO>() as u32) == 0 {
+            return (0, 0);
+        }
+        let base = info.lpBaseOfDll as u64;
+        (base, base + u64::from(info.SizeOfImage))
+    }
+}
+
+/// Function names from our executable's debug information (dbghelp).
+struct Symbols(bool);
+
+impl Symbols {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SYMOPT_UNDNAME, SymInitializeW, SymSetOptions};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: initialises dbghelp for this process once, loading its
+        // modules' symbols.
+        let ok = unsafe {
+            SymSetOptions(SYMOPT_UNDNAME);
+            SymInitializeW(GetCurrentProcess(), std::ptr::null(), 1) != 0
+        };
+        Symbols(ok)
+    }
+
+    fn name(&self, pc: u64) -> String {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SYMBOL_INFO, SymFromAddr};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !self.0 {
+            return locate(pc as usize);
+        }
+        #[repr(C)]
+        struct Named {
+            info: SYMBOL_INFO,
+            rest: [u8; 512],
+        }
+        // SAFETY: zeroed is valid for both; the sizes are set as dbghelp wants.
+        let mut s: Named = unsafe { std::mem::zeroed() };
+        s.info.SizeOfStruct = size_of::<SYMBOL_INFO>() as u32;
+        s.info.MaxNameLen = 512;
+        let mut displacement = 0u64;
+        // SAFETY: room for `MaxNameLen` name bytes after the struct.
+        let ok = unsafe { SymFromAddr(GetCurrentProcess(), pc, &mut displacement, &mut s.info) } != 0;
+        if !ok {
+            return locate(pc as usize);
+        }
+        let len = (s.info.NameLen as usize).min(511);
+        // SAFETY: dbghelp wrote `NameLen` bytes from `Name`.
+        let bytes = unsafe { std::slice::from_raw_parts(s.info.Name.as_ptr().cast::<u8>(), len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 /// `THREAD_BASIC_INFORMATION` (ntddk).
 #[repr(C)]
 struct BasicInfo {

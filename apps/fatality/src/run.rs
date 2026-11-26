@@ -20,11 +20,17 @@ pub fn run(
     fatality_hle::modules::lifecycle::wait_for_previous();
     let cfg = fatality_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = fatality_loader::prepare(&original)?;
+    let mut prepared = fatality_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match fatality_game::identify(&hash) {
+    let build = fatality_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
+    }
+    // The upscaler choice matters only on a Series S (a Series X picks type
+    // 6 itself): the Series X image stays the title's own, unpatched.
+    if matches!(console, Console::SeriesS) {
+        apply_title_patches(&mut prepared, build)?;
     }
 
     let images = cfg.cache_subdir("images")?;
@@ -136,6 +142,7 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &fatality_loader::LoadedImage, cfg: &fatality_core::Config) {
     fatality_loader::dump_stacks_on_schedule();
+    fatality_loader::sample_on_schedule();
     fatality_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `FATALITY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
@@ -341,4 +348,59 @@ mod tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// The known build's code patches (`FATALITY_TITLE_PATCHES=0`: none), then
+/// any from `FATALITY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
+/// bytes must be there (another build of the title is refused), and the
+/// patched copy has a file name of its own. From victory-fork #798.
+#[cfg(windows)]
+fn apply_title_patches(
+    prepared: &mut fatality_loader::PreparedImage,
+    build: Option<&fatality_game::KnownBuild>,
+) -> Result<()> {
+    let mut patches = Vec::new();
+    let mut names = Vec::new();
+    if std::env::var("FATALITY_TITLE_PATCHES").as_deref() != Ok("0") {
+        for p in build.map_or(&[][..], |b| b.patches) {
+            patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+            names.push(p.name.to_owned());
+        }
+    }
+    let spec = std::env::var("FATALITY_TITLE_PATCH").unwrap_or_default();
+    for one in spec.split(',').filter(|p| !p.trim().is_empty()) {
+        let parts: Vec<&str> = one.split(':').collect();
+        anyhow::ensure!(
+            parts.len() == 3,
+            "FATALITY_TITLE_PATCH entry is not <rva>:<old>:<new>: {one}"
+        );
+        let rva = u32::from_str_radix(parts[0].trim().trim_start_matches("0x"), 16)?;
+        patches.push((rva, from_hex(parts[1])?, from_hex(parts[2])?));
+        names.push("FATALITY_TITLE_PATCH".to_owned());
+    }
+    if patches.is_empty() {
+        return Ok(());
+    }
+    prepared.patch(&patches)?;
+    for ((rva, old, new), name) in patches.iter().zip(names) {
+        println!("title patch    +{rva:#x} {name}: {} -> {}", hex_str(old), hex_str(new));
+    }
+    Ok(())
+}
+
+/// Bytes as lower-case hex.
+#[cfg(windows)]
+fn hex_str(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Bytes from hex digits.
+#[cfg(windows)]
+fn from_hex(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim();
+    anyhow::ensure!(s.len().is_multiple_of(2), "odd hex length: {s}");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
+        .collect()
 }

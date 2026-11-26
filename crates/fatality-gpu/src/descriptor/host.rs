@@ -26,6 +26,12 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
+    /// `made` without the lock, for the lookups that find the slot up to
+    /// date (nearly all: the title's six recording threads asked the one
+    /// lock tens of thousands of times a frame). Stored under `made`'s
+    /// lock, after the slot is made; 0 while it is not. From victory-fork
+    /// #1117 (GPL-3.0-or-later).
+    made_fast: Vec<std::sync::atomic::AtomicU64>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -638,6 +644,7 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
+            made_fast: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             next: Mutex::new((0, vec![false; DYNAMIC as usize])),
             free: std::sync::atomic::AtomicU32::new(DYNAMIC),
@@ -882,6 +889,7 @@ impl HostHeap {
         let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
             return;
         };
+        self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
         if key == 0 {
             return;
         }
@@ -1268,6 +1276,13 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        // Up to date: no lock (the slow path below changes nothing then).
+        if tag == VIEW_TAG
+            && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+            && let Some(view) = view_at(i, generation)
+        {
+            return Some(view);
+        }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
@@ -1275,6 +1290,7 @@ impl HostHeap {
             // title released): nothing to read.
             if made[index as usize] != 0 {
                 made[index as usize] = 0;
+                self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.make_null(index);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
@@ -1317,6 +1333,8 @@ impl HostHeap {
                 return Some(view);
             }
             made[index as usize] = if later { 0 } else { key };
+            // Not up to date while it is being made.
+            self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
             let kept = if later {
                 None
             } else {
@@ -1326,6 +1344,9 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
+            if !later {
+                self.made_fast[index as usize].store(key, std::sync::atomic::Ordering::Release);
+            }
         }
         Some(view)
     }
@@ -1842,6 +1863,11 @@ fn twin_uav(
         (other, _) => other,
     };
     Some(desc)
+}
+
+/// [`make`] for the passes of our own (`crate::ambient`).
+pub(crate) fn make_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+    make(view, at)
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
