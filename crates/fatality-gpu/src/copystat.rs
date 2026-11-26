@@ -1127,6 +1127,7 @@ pub(crate) fn log(frames: f64) {
         c[C::WatchFailed as usize],
         c[C::WatchKnownView as usize],
     );
+    tracing::info!("{}", crate::watch::asks_line(frames));
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
     // recording thread did.

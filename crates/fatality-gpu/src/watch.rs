@@ -30,6 +30,7 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+#[derive(Default)]
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
@@ -37,10 +38,16 @@ struct Journal {
     written: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
+    /// The kernel askings made, by who made them ([`AskStats`]).
+    stats: AskStats,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
+    /// `ahead` has its starts and its ends both in increasing order (as
+    /// [`ask_reservations`] leaves it), so a range is looked up by halves,
+    /// not by walking every entry.
+    ordered: bool,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -52,10 +59,68 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
+    stats: AskStats { calls: [0; 4], pages: [0; 4], regions: 0 },
     ahead: Vec::new(),
+    ordered: false,
     ahead_asked: 0,
     kept: false,
 });
+
+/// Who made a kernel asking, for [`AskStats`].
+#[derive(Clone, Copy)]
+enum Caller {
+    /// The submission's one asking ([`ask_once`]), either way.
+    Once,
+    /// A run of ranges close together ([`ask_ahead`]).
+    Ahead,
+    /// A half of a run whose asking failed ([`ask_run`]).
+    Run,
+    /// One copy's own asking ([`writes_view`]).
+    Other,
+}
+
+/// The kernel's write-watch askings made, failed ones too, and the 4 KiB
+/// pages they covered, by [`Caller`]; and the allocation queries of
+/// [`ask_reservations`]. Answers from the guards or the journal are not
+/// askings. After Kelvaroq 0045 (GPL-3.0), which counts the same way.
+#[derive(Default)]
+struct AskStats {
+    calls: [u64; 4],
+    pages: [u64; 4],
+    regions: u64,
+}
+
+/// Whether a submission's one asking ([`ask_once`]) joins its ranges by the
+/// allocation they lie in ([`ask_reservations`]) rather than by distance
+/// with halves on failure and a call for each range left alone
+/// (`FATALITY_WATCH_RESERVATION=1`; off by default). From Kelvaroq 0045
+/// (GPL-3.0): one read-and-reset per reservation and submission, their
+/// heavy frames 129 to 110 ms (median) on an RTX 5080.
+fn by_reservation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FATALITY_WATCH_RESERVATION").is_some_and(|v| v == "1"))
+}
+
+/// The frame line's account of the kernel askings since the last line
+/// ([`AskStats`], taken), per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn asks_line(frames: f64) -> String {
+    let stats = std::mem::take(&mut JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).stats);
+    let per = |n: u64| n as f64 / frames;
+    let gb = |pages: u64| per(pages) * KERNEL_PAGE as f64 / 1e9;
+    let [once, ahead, run, other] = stats.calls.map(per);
+    let [once_gb, ahead_gb, run_gb, other_gb] = stats.pages.map(gb);
+    format!(
+        "write-watch kernel calls per frame {:.0} covering {:.2} GB (FATALITY_WATCH_RESERVATION={}): \
+         submission's one asking {once:.0} / {once_gb:.2} GB, runs ahead {ahead:.0} / {ahead_gb:.2} GB, \
+         halves of failed runs {run:.0} / {run_gb:.2} GB, single copies {other:.0} / {other_gb:.2} GB; \
+         {:.0} allocation queries",
+        per(stats.calls.iter().sum()),
+        gb(stats.pages.iter().sum()),
+        u8::from(by_reservation()),
+        per(stats.regions),
+    )
+}
 
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
@@ -85,15 +150,21 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    let j = &mut *j;
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if j.kept {
         return;
     }
+    ask_nearby(&mut j, &pieces);
+}
+
+/// [`ask_ahead`]'s asking of `pieces` (page ranges, sorted): one run of
+/// those closer than [`AHEAD_GAP`], by halves where a run fails.
+fn ask_nearby(j: &mut Journal, pieces: &[(usize, usize)]) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
+    j.ordered = false;
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -106,7 +177,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(j, &pieces[i..k]);
+        ask_run(j, &pieces[i..k], Caller::Ahead);
         i = k;
     }
 }
@@ -176,9 +247,20 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    if by_reservation() {
+        let pieces = sorted_pages(ranges);
+        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        ask_reservations(&mut j, &pieces);
+        return;
+    }
     ask_ahead(ranges);
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    let j = &mut *j;
+    ask_remaining(&mut j, ranges);
+}
+
+/// What [`ask_once`] asks after [`ask_ahead`]: the ranges no run held.
+fn ask_remaining(j: &mut Journal, ranges: &[(usize, usize)]) {
+    j.ordered = false;
     if j.ahead.is_empty() {
         // `ask_ahead` asked nothing (fewer than two ranges).
         j.asked += 1;
@@ -197,11 +279,147 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         if known_view(start) {
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last, Caller::Once) {
             j.ahead.push((first, last));
         }
     }
     j.kept = !j.ahead.is_empty();
+}
+
+/// `ranges` as page ranges, empty ones left out, in order.
+fn sorted_pages(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut pieces: Vec<_> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1)
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    pieces.sort_unstable();
+    pieces
+}
+
+/// The allocation holding page `first`: the page its allocation ends at,
+/// and whether it is private memory (not a mapped view, which cannot be
+/// write-watched). `None` if Windows cannot say (free memory). One query
+/// covers every later piece of the same allocation. From Kelvaroq 0045
+/// (GPL-3.0).
+fn reservation(first: usize) -> Option<(usize, bool)> {
+    use windows_sys::Win32::System::Memory::{
+        MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data filled in by the query.
+    let mut info: WIN32_MEMORY_REGION_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size; the returned size is
+    // optional.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            (first * PAGE) as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !ok {
+        return None;
+    }
+    let end = (info.AllocationBase as usize).checked_add(info.RegionSize)? / PAGE;
+    // SAFETY: the flags word of the union, filled in by the query; bit zero
+    // is Private.
+    Some((end, unsafe { info.Anonymous.Flags } & 1 != 0))
+}
+
+/// Whether the piece `(start, end)` joins the run `[first, last)` in one
+/// asking. Within [`AHEAD_GAP`] as before; beyond it only when the gap is
+/// no longer than the smaller of the two, so two tiny copies far apart do
+/// not walk the page tables of everything between them. Never past
+/// [`AHEAD_MAX`]. From Kelvaroq 0045 (GPL-3.0).
+fn can_join(first: usize, last: usize, (start, end): (usize, usize)) -> bool {
+    last.max(end) - first <= AHEAD_MAX
+        && start.saturating_sub(last) <= AHEAD_GAP.max((last - first).min(end - start))
+}
+
+/// [`ask_once`] with `FATALITY_WATCH_RESERVATION=1` ([`by_reservation`]):
+/// the submission's `pieces` (page ranges, sorted) are asked about in runs
+/// that stay inside one allocation, found by one query each, so a run does
+/// not fail for crossing into the next allocation and get asked again by
+/// halves (Kelvaroq 0045, GPL-3.0: 51 of their 245 busy samples were in
+/// GetWriteWatch, seven of them below such halves). Each run is one
+/// read-and-reset: pages written in the gaps between pieces are journalled
+/// too (their reset is no loss), but only the pieces asked for are answered
+/// from the journal, so another copy over a gap still asks for itself.
+///
+/// What is not asked, or fails, is left to [`writes_view`] as before:
+/// views the guards hold ([`known_view`], victory-fork #670, which keeps
+/// parked placeholder blocks out as well) and other mapped views, unless
+/// `FATALITY_VIEW_ASK=1`. Every submission starts a fresh asking.
+fn ask_reservations(j: &mut Journal, mut pieces: &[(usize, usize)]) {
+    j.asked += 1;
+    j.ahead_asked = j.asked;
+    j.ahead.clear();
+    j.ordered = true;
+    // Even when nothing is answered here (all views) the asking stands: the
+    // flushes would only ask the same failing runs again ([`ask_ahead`]).
+    // Every refresh is still answered by `writes_view`.
+    j.kept = !pieces.is_empty();
+    let mut allocation: Option<(usize, bool)> = None;
+    while let Some(&(first, end)) = pieces.first() {
+        if allocation.is_none_or(|(limit, _)| first >= limit) {
+            // As the old asking did: view memory the guards hold is theirs.
+            if known_view(first * PAGE) {
+                pieces = &pieces[1..];
+                continue;
+            }
+            // A piece alone takes one call anyway; its allocation is worth a
+            // query only when a neighbour could join it.
+            let neighbour = pieces.get(1).is_some_and(|&next| can_join(first, end, next));
+            allocation = if neighbour {
+                j.stats.regions += 1;
+                reservation(first)
+            } else {
+                None
+            };
+        }
+        let (limit, private) = allocation.unwrap_or((end, true));
+        let mut last = end;
+        let mut n = 1;
+        while let Some(&next) = pieces.get(n) {
+            if last > limit || next.1 > limit || !can_join(first, last, next) {
+                break;
+            }
+            last = last.max(next.1);
+            n += 1;
+        }
+        if (private || force_view_ask()) && ask_kernel(j, first, last, Caller::Once) {
+            keep_requested(&mut j.ahead, &pieces[..n]);
+        }
+        // Failed (across allocations, not write-watched, or raced with a
+        // remapping): nothing of these pieces is answered here.
+        pieces = &pieces[n..];
+    }
+}
+
+/// Notes `pieces` (sorted, all inside one successful asking) as answered,
+/// keeping both the starts and the ends of `ahead` in increasing order
+/// ([`Journal::ordered`]): a piece inside the last entry adds nothing, and
+/// touching pieces share an entry only within one asking. From Kelvaroq
+/// 0045 (GPL-3.0).
+fn keep_requested(ahead: &mut Vec<(usize, usize)>, pieces: &[(usize, usize)]) {
+    let mut same_call = false;
+    for &(start, end) in pieces {
+        if let Some((_, last)) = ahead.last_mut() {
+            if end <= *last {
+                continue;
+            }
+            if same_call && start <= *last {
+                *last = end;
+                continue;
+            }
+        }
+        ahead.push((start, end));
+        same_call = true;
+    }
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -232,48 +450,32 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
-fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
+fn ask_run(j: &mut Journal, pieces: &[(usize, usize)], caller: Caller) {
     if pieces.len() < 2 {
         return;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if ask_kernel(j, first, last) {
+    if ask_kernel(j, first, last, caller) {
         j.ahead.push((first, last));
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(j, a);
-    ask_run(j, b);
+    ask_run(j, a, Caller::Run);
+    ask_run(j, b, Caller::Run);
 }
 
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
-fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
-    let mut granularity = 0;
+fn ask_kernel(j: &mut Journal, first: usize, last: usize, caller: Caller) -> bool {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
-    if failed {
+    let Some(count) = kernel_pages(j, first, last, caller) else {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WatchFailed, 1);
         return false;
-    }
+    };
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -289,6 +491,34 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
+/// The kernel's written pages of pages `[first, last)`, read and reset in
+/// one call (so no store falls between a read and a separate reset), into
+/// `j.found`: how many, or `None` if the range is not write-watched memory
+/// of one reservation. The buffer holds an entry for every 4 KiB page, so
+/// even a wholly written range is answered whole. Counted in
+/// [`AskStats`] under `caller`.
+fn kernel_pages(j: &mut Journal, first: usize, last: usize, caller: Caller) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let mut count = (last - first) * PAGE / KERNEL_PAGE;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    j.stats.calls[caller as usize] += 1;
+    j.stats.pages[caller as usize] += count as u64;
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
+    (!failed).then_some(count)
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -297,10 +527,21 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    cached(&j, first, last)
+}
+
+/// [`asked`] of pages `[first, last)`, with the journal held.
+fn cached(j: &Journal, first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let covered = if j.ordered {
+        // Ends in order: the first entry ending at or past `last` is the
+        // one with the lowest start that could hold the range (Kelvaroq
+        // 0045, GPL-3.0; thousands of refreshes a submission look up here).
+        let i = j.ahead.partition_point(|&(_, end)| end < last);
+        j.ahead.get(i).is_some_and(|&(start, _)| start <= first)
+    } else {
+        j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
+    };
+    covered.then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -320,25 +561,13 @@ pub(crate) fn writes_view(
     end: usize,
     guarded: bool,
 ) -> Option<(u64, Vec<(usize, u64)>, Option<bool>)> {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-            None,
-        ));
+    if let Some((now, written)) = cached(j, first, last) {
+        return Some((now, written, None));
     }
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
-    let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // View memory the guards already hold cannot be write-watched: the
@@ -346,25 +575,15 @@ pub(crate) fn writes_view(
     // times a frame (victory-fork #670: 3,879 failed askings a frame down
     // to 264).
     let known = guarded && known_view(first * PAGE);
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = known
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        } != 0;
+    let answer = if known { None } else { kernel_pages(j, first, last, Caller::Other) };
+    let failed = answer.is_none();
+    let count = answer.unwrap_or(0);
     #[cfg(feature = "diagnostics")]
     if failed {
         use crate::copystat::{C, add};
         add(if known { C::WatchKnownView } else { C::WatchFailed }, 1);
     }
     let guarded = if failed {
-        count = 0;
         if !guarded {
             return None;
         }
@@ -408,13 +627,18 @@ const BLOCK: usize = PAGE;
 /// watch about it can only fail. `FATALITY_VIEW_ASK=1` asks the kernel
 /// anyway, as before. From victory-fork #670 (GPL-3.0-or-later).
 fn known_view(start: usize) -> bool {
-    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ASK.get_or_init(|| std::env::var_os("FATALITY_VIEW_ASK").is_some_and(|v| v == "1")) {
+    if force_view_ask() {
         return false;
     }
     let g = guards();
     let block = start / BLOCK;
     g.protected.contains(&block) || g.absent.contains(&block)
+}
+
+/// `FATALITY_VIEW_ASK=1`: view memory is asked about in the kernel too.
+fn force_view_ask() -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASK.get_or_init(|| std::env::var_os("FATALITY_VIEW_ASK").is_some_and(|v| v == "1"))
 }
 
 struct Guards {
@@ -843,6 +1067,9 @@ fn writable(at: usize) -> bool {
 }
 
 #[cfg(test)]
+mod submission_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
@@ -873,6 +1100,21 @@ mod tests {
         let (later, again) = writes(p + PAGE, p + 2 * PAGE, false).expect("watched");
         assert!(later > now);
         assert_eq!(again, [(p / PAGE + 1, now)]);
+        // Across two submissions' askings (`ask_once`, either way): a store
+        // between them to a page the first asking already reset is found by
+        // the second (after Kelvaroq 0045, GPL-3.0). Other tests may end the
+        // asking meanwhile; `writes` then asks the kernel, with the same
+        // answer.
+        ask_once(&[(start, end)]);
+        let (first, _) = writes(start, end, false).expect("watched");
+        ask_once_end();
+        // SAFETY: an ordinary store between submissions to the same page.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(2) };
+        ask_once(&[(start, end)]);
+        let (second, seen) = writes(start, end, false).expect("watched");
+        ask_once_end();
+        assert!(second > first);
+        assert_eq!(seen, [(p / PAGE + 1, second)]);
         let mut plain = vec![0u8; PAGE];
         assert!(
             writes(
