@@ -18,6 +18,11 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+/// List calls written down and carried out by threads of ours
+/// (`FATALITY_THIN=1`; after avatarmanz/VIctory-7900XTX, GPL-3.0).
+#[cfg(windows)]
+mod thin;
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -127,6 +132,10 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// With `FATALITY_THIN=1`: the calls written down and not carried out
+    /// yet ([`thin`]); none otherwise.
+    #[cfg(windows)]
+    thin: Option<std::sync::Arc<thin::Lane>>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -589,10 +598,44 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(windows)]
+        thin: None,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
+    // With `FATALITY_THIN=1` its calls are written down and carried out by
+    // threads of ours, on this same list ([`thin`]).
+    #[cfg(windows)]
+    let list = {
+        let mut list = list;
+        if thin::on() {
+            list.object = if crate::device::newer() {
+                Object::new(&NEWER_THIN_FUNCTIONS)
+            } else {
+                Object::new(&THIN_FUNCTIONS)
+            };
+            list.thin = Some(thin::Lane::new(std::ptr::from_ref(&*list).cast()));
+        }
+        list
+    };
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+}
+
+/// Returns once the calls written down on the submitted `lists` are carried
+/// out (`FATALITY_THIN=1`; at once otherwise): what a submission does with
+/// a list from here on finds it as when the calls were carried out inside
+/// them.
+#[cfg(windows)]
+pub(crate) fn settle(lists: &[This]) {
+    if thin::on() {
+        thin::settle(lists);
+    }
+}
+
+/// The frame line of [`thin`] (nothing when it is off).
+#[cfg(windows)]
+pub(crate) fn thin_line(frames: f64) {
+    thin::line(frames);
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -971,7 +1014,8 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize);
+            // (With `FATALITY_CARD_STEPS=2` the card may fill it.)
+            list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = 0;
             #[cfg(feature = "diagnostics")]
@@ -2169,6 +2213,11 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+/// Of lists whose calls are written down (`FATALITY_THIN=1`).
+#[cfg(windows)]
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+#[cfg(windows)]
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {
@@ -2209,6 +2258,9 @@ mod tests {
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
         assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        // Through the table, as the title calls it (with `FATALITY_THIN=1`
+        // the reset waits there for the close written down before it).
+        let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());

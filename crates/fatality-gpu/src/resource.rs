@@ -156,16 +156,23 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
-        format: desc.format,
-        samples: desc.sample_count.max(1),
-        swizzle,
-    })
+    // The XOR modes' addresses follow the console's pipes (their sizes do
+    // not; the other modes' addresses do not either). Base swizzle 0: the
+    // title's descriptions carry none. klbf-lab ee7081b / XTP (GPL-3.0).
+    texture::Texture::for_gpu(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array_size),
+            mips: u32::from(desc.mip_levels),
+            format: desc.format,
+            samples: desc.sample_count.max(1),
+            swizzle,
+        },
+        crate::console::current().pipes(),
+        0,
+    )
     .ok()
 }
 
@@ -1698,8 +1705,41 @@ fn host_texture(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        if crate::descriptor::host::show_after() {
+            made_now(t);
+        }
     }
     texture
+}
+
+/// Host textures made in the last second, and when (ms), with
+/// `FATALITY_SHOW_AFTER` ([`fresh`]).
+#[cfg(windows)]
+static RECENT: std::sync::Mutex<std::collections::VecDeque<(usize, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Whether `texture` was made in the last second: a slot that shows it
+/// waits for its upload (`crate::descriptor::host::show_after`). As
+/// avatarmanz/VIctory-7900XTX pool.rs `fresh` (GPL-3.0), for committed
+/// textures; one older than that has had its upload run long since.
+#[cfg(windows)]
+pub(crate) fn fresh(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::core::Interface;
+    let raw = texture.as_raw() as usize;
+    let since = crate::host::now_ms().saturating_sub(1000);
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent.iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
+}
+
+#[cfg(windows)]
+fn made_now(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    use windows::core::Interface;
+    let now = crate::host::now_ms();
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    while recent.front().is_some_and(|r| r.1 + 1000 < now) {
+        recent.pop_front();
+    }
+    recent.push_back((texture.as_raw() as usize, now));
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -2029,6 +2069,94 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
         return None;
     }
     footprint(&d).map(|f| f.size)
+}
+
+/// Whether placed textures are read from the first mip their view shows
+/// (`FATALITY_PARTIAL_MIPS=1`; off by default). A title that streams
+/// textures describes every mip of them and has memory only for the small
+/// mips it streamed in, and the next texture lies right behind those:
+/// read whole, the large mips were filled from the neighbour's bytes
+/// (blocks of another texture at the bottom of the picture), and the
+/// neighbour's views were taken for stale. From ZSlayerHQ 4436f8f (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn partial_mips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FATALITY_PARTIAL_MIPS").is_some_and(|v| v == "1"))
+}
+
+/// Width, height and format of title texture `this` (`None` for a
+/// buffer): the kinds `crate::texback` copies back go by them. klbf-lab
+/// ebdbcc3 / vx-layer eee5667 (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some((r.desc.width, r.desc.height, r.desc.format))
+}
+
+/// Title texture `this`'s console layout (one plane), where it lies in
+/// title memory and the bytes that layout takes, for `crate::texback`;
+/// `None` for a buffer or a texture with planes. klbf-lab ebdbcc3 /
+/// vx-layer eee5667 (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let t = texture_layout(&r.desc)?;
+    let [plane] = &t.planes[..] else {
+        return None;
+    };
+    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+}
+
+/// The bytes of title memory the mips from `first` on of a texture with
+/// the resource description `desc` take where the title placed it: the
+/// smaller mips lie at the start, so these are what a view that shows only
+/// them needs (a 1024x1024 texture of which 128x128 is there has the next
+/// texture right behind that). The whole texture for mip 0, for a buffer,
+/// and where the layout cannot end behind the smaller mips (arrays,
+/// volumes, several planes). From ZSlayerHQ 4436f8f (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if first == 0 || d.dimension == BUFFER {
+        return placed_bytes(desc);
+    }
+    let whole = placed_bytes(desc)?;
+    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+        return Some(whole);
+    };
+    let bytes = t.planes[0].layout.bytes_from(first);
+    // The layout's own alignment: the title packs the next texture at it,
+    // and a larger one asked for the whole would reach into that one.
+    Some(bytes.checked_next_multiple_of(t.alignment.max(1)).unwrap_or(whole).min(whole))
+}
+
+/// The first mip a placed texture's view shows, if [`partial_mips`] is
+/// on; 0 (the whole texture, as before) otherwise.
+#[cfg(windows)]
+pub(crate) fn first_mip(view: &[u32]) -> u32 {
+    if partial_mips() { view_first_mip(view) } else { 0 }
+}
+
+/// The first mip a view shows (its words as the title wrote them): of a
+/// view of one 2D texture; the others show whole textures. From ZSlayerHQ
+/// 4436f8f (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn view_first_mip(view: &[u32]) -> u32 {
+    const TEXTURE_2D_VIEW: u32 = 4;
+    match *view {
+        [_, TEXTURE_2D_VIEW, _, _, first, ..] => first.min(15),
+        _ => 0,
+    }
 }
 
 /// The resource for a texture placed at `address` with the resource

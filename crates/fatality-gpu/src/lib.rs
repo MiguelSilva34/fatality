@@ -56,6 +56,8 @@ mod memory;
 mod shadow;
 pub mod signature;
 #[cfg(windows)]
+mod texback;
+#[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod watch;

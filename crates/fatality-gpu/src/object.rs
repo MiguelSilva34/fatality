@@ -127,6 +127,15 @@ pub(crate) fn hand_out<T>(
     answer(kind, iid, Some(Box::into_raw(object).cast()), out)
 }
 
+/// Whether the caller holds the only reference to object `this` (a release
+/// now would free it): a list whose calls are written down waits for them
+/// first (`crate::list::thin`).
+#[cfg(windows)]
+pub(crate) fn last_reference(this: This) -> bool {
+    // SAFETY: `this` is one of our objects.
+    unsafe { &*this }.refs.load(Ordering::Acquire) == 1
+}
+
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.

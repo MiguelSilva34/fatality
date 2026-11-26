@@ -76,6 +76,13 @@ fn sample_for(seconds: f64, every_ms: f64) {
     // The top frame of every sample, ours or not (the title's code, the
     // system's, the driver's).
     let mut tops: HashMap<u64, u64> = HashMap::new();
+    // Samples of threads running (their top frame not in ntdll, where
+    // waits sit), and per function of ours how often it is on such a
+    // stack (inclusive) or the innermost of ours (exclusive): CPU time.
+    let ntdll = module_named("ntdll.dll");
+    let mut busy = 0u64;
+    let mut busy_incl: HashMap<u64, u64> = HashMap::new();
+    let mut busy_excl: HashMap<u64, u64> = HashMap::new();
     let mut samples = 0u64;
     let mut in_ours = 0u64;
     let mut frames = Vec::with_capacity(MAX_FRAMES);
@@ -101,6 +108,19 @@ fn sample_for(seconds: f64, every_ms: f64) {
             samples += 1;
             *tops.entry(frames[0]).or_default() += 1;
             let in_range = |pc: &u64| ours.0 <= *pc && *pc < ours.1;
+            if !(ntdll.0 <= frames[0] && frames[0] < ntdll.1) {
+                busy += 1;
+                if let Some(top) = frames.iter().copied().find(in_range) {
+                    *busy_excl.entry(top).or_default() += 1;
+                }
+                let mut once: Vec<u64> = Vec::new();
+                for pc in frames.iter().copied().filter(in_range) {
+                    if !once.contains(&pc) {
+                        once.push(pc);
+                        *busy_incl.entry(pc).or_default() += 1;
+                    }
+                }
+            }
             if let Some(top) = frames.iter().copied().find(in_range) {
                 in_ours += 1;
                 // Exclusive: the innermost frame of ours (time in system
@@ -159,6 +179,19 @@ fn sample_for(seconds: f64, every_ms: f64) {
     eprintln!("  busiest top frames:");
     for (place, n) in named.iter().take(60) {
         eprintln!("    {:5.2} %  {place}", pct(*n));
+    }
+    let bpct = |n: u64| 100.0 * n as f64 / busy.max(1) as f64;
+    eprintln!("  running samples: {busy} ({:.1} % of all); of them, our code innermost (exclusive, % of running):", pct(busy));
+    let mut v: Vec<(u64, u64)> = busy_excl.into_iter().collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
+    for (pc, n) in v.into_iter().take(120) {
+        eprintln!("    {:5.2} %  {}", bpct(n), locate(pc as usize));
+    }
+    eprintln!("  running samples, our code on the stack (inclusive, % of running):");
+    let mut v: Vec<(u64, u64)> = busy_incl.into_iter().collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
+    for (pc, n) in v.into_iter().take(400) {
+        eprintln!("    {:5.2} %  {}", bpct(n), locate(pc as usize));
     }
     eprintln!("  where our code was innermost (exclusive, % of all samples):");
     for (name, n) in by_name(&exclusive, false).into_iter().take(45) {
@@ -256,6 +289,27 @@ fn stack_region(rsp: usize) -> Option<(usize, usize)> {
     let n = unsafe { VirtualQuery(rsp as *const _, &mut m, size_of_val(&m)) };
     (n != 0 && m.State == MEM_COMMIT)
         .then(|| (m.AllocationBase as usize, (m.BaseAddress as usize).saturating_add(m.RegionSize)))
+}
+
+/// The address range of a loaded module, by name.
+fn module_named(name: &str) -> (u64, u64) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: a loaded module's handle; plain queries.
+    unsafe {
+        let module = GetModuleHandleW(wide.as_ptr());
+        if module.is_null() {
+            return (0, 0);
+        }
+        let mut info: MODULEINFO = std::mem::zeroed();
+        if GetModuleInformation(GetCurrentProcess(), module, &mut info, size_of::<MODULEINFO>() as u32) == 0 {
+            return (0, 0);
+        }
+        let base = info.lpBaseOfDll as u64;
+        (base, base + u64::from(info.SizeOfImage))
+    }
 }
 
 /// The address range of our own executable.

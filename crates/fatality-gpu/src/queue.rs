@@ -517,6 +517,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // With `FATALITY_THIN=1` the lists' calls were written down: they are
+    // carried out first, so everything below finds the lists as before.
+    #[cfg(windows)]
+    {
+        // SAFETY: the title passes `count` lists.
+        crate::list::settle(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    }
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

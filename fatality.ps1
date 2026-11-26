@@ -10,6 +10,9 @@
 # -NoAutoA  do not press A by itself on the profile screen
 # -FastMenus menus and loading screens up to 250 FPS instead of the 30 the
 #           game asks for (the world runs below 30 FPS anyway)
+# -Water    the water simulation's height maps copied back to the game, in
+#           their XOR tiling (klbf-lab, vx-layer): boats float, for Jason's
+#           first mission. Not yet tried in that mission.
 #
 # First run: a few minutes of black screen while shaders are prepared;
 # later runs reuse the cache. The log goes to .\run\fatality-<time>.log.
@@ -19,7 +22,8 @@ param(
     [string]$Cache = "$PSScriptRoot\run\cache",
     [switch]$Slow,
     [switch]$NoAutoA,
-    [switch]$FastMenus
+    [switch]$FastMenus,
+    [switch]$Water
 )
 
 $exe = "$PSScriptRoot\target\diag\fatality.exe"
@@ -92,6 +96,10 @@ if (-not $Slow) {
     # wait before each of the ~3,400 a frame. RTX 5080, same scene: 8.8 FPS
     # without, 10.1 with it (up to 10.8); the picture checked in captures.
     $env:FATALITY_MESH_LAUNCH = '1'
+    # The title's list calls written down on its threads and translated by
+    # eight of ours (avatarmanz/VIctory-7900XTX): RTX 5080, same scene,
+    # 10.4 FPS without, 11.1 with it (two runs); the picture checked.
+    $env:FATALITY_THIN = '1'
 }
 
 # The ray-traced light does not run: the program that would put its stale
@@ -108,6 +116,11 @@ $env:FATALITY_AMBIENT_REFLECT = '1'
 # some of it through other addresses, which left walls and ceilings missing
 # for a whole run. Walls drawn in 3 runs of 3 with it; costs about 0.5 FPS.
 $env:FATALITY_VIEW_SWEEP = '60'
+
+if ($Water) {
+    $env:FATALITY_XOR_TEXTURES = '1'
+    $env:FATALITY_TEXTURE_BACK = '256x256f41,256x256f16,64x64f16,128x128f36'
+}
 
 if ($FastMenus) {
     # The game paces itself on a 33.3 ms frame clock (30 FPS); a 4 ms one

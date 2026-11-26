@@ -147,16 +147,22 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
-    let texture = Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array),
-        mips: u32::from(desc.mips),
-        format: desc.format,
-        samples: desc.samples.max(1),
-        swizzle,
-    })
+    // The XOR modes' addresses follow the console's pipes; sizes, and the
+    // other modes, do not. klbf-lab ee7081b / XTP (GPL-3.0).
+    let texture = Texture::for_gpu(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array),
+            mips: u32::from(desc.mips),
+            format: desc.format,
+            samples: desc.samples.max(1),
+            swizzle,
+        },
+        fatality_gpu::console::current().pipes(),
+        0,
+    )
     .ok()?;
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
@@ -363,6 +369,13 @@ fn copy_args(
     })
 }
 
+/// Whether copies and element offsets refuse `layout` as before the XOR
+/// modes had addresses: an XOR layout without `FATALITY_XOR_TEXTURES=1`
+/// ([`fatality_gpu::console::xor_textures`]).
+fn refused(layout: &Layout) -> bool {
+    layout.desc.swizzle.xor() && !fatality_gpu::console::xor_textures()
+}
+
 fn result(r: Result<(), Error>) -> HRESULT {
     match r {
         Ok(()) => S_OK,
@@ -396,9 +409,12 @@ extern "system" fn copy_into(
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let r = if refused(a.layout) {
+        Err(Error::Unsupported)
+    } else {
+        a.layout
+            .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+    };
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
     }
@@ -433,9 +449,12 @@ extern "system" fn copy_from(
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let r = if refused(a.layout) {
+        Err(Error::Unsupported)
+    } else {
+        a.layout
+            .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+    };
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy out of a texture failed");
     }
@@ -560,7 +579,12 @@ extern "system" fn element_offset(
         return 0;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
-    match p.layout.offset(mip, x, y, z) {
+    let at = if refused(&p.layout) {
+        Err(Error::Unsupported)
+    } else {
+        p.layout.offset(mip, x, y, z)
+    };
+    match at {
         Ok(at) => p.offset + at,
         Err(e) => {
             tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
