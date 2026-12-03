@@ -25,31 +25,40 @@ In any form (files, string literals, fixtures, snapshots, docs):
 
 ## The one exception
 
-`crates/fatality-formats/src/bcpack-tables.bin` (about 78 KB): the constant
+`crates/victory-formats/src/bcpack-tables.bin` (about 78 KB): the constant
 tables of the BCPack format (entropy models, index rank tables, control
 codes, per-format dictionaries). A BCPack stream cannot be decoded without
-exactly these tables and they cannot be derived, so they ship with Fatality
+exactly these tables and they cannot be derived, so they ship with VIctory
 by the project owner's decision (2026-11-23), entered as an exception in
 `xtask/src/policy.rs`. They are part of the format, not our work, and the
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
+## No pictures of the game (2026-11-29)
+
+For some hours on 29 November 2026 the README linked four screenshots of
+this build's own picture, kept as assets of a release outside this tree.
+They were taken down the same day and that release deleted: a picture of the
+game is the game's, whoever's program drew it. No picture of the game is
+shown or linked from this repository, and none is accepted in the tree, in
+issues or in pull requests.
+
 ## Where data lives
 
-Outside the repository, configured in `fatality.toml`: `game_dir` (the
+Outside the repository, configured in `victory.toml`: `game_dir` (the
 user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\fatality\cache`).
+(default `%LOCALAPPDATA%\victory\cache`).
 
 ## Enforcement
 
 1. `.gitignore` keeps common data types out of `git status`.
 2. `cargo xtask policy` (run by the pre-commit hook; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
-   type, be under 512 KiB, contain no binary data or known binary
+   type, be under 768 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
 3. At runtime, everything that writes derived data calls
-   `fatality_core::ensure_outside_repo`.
+   `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 
@@ -58,7 +67,3 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 A follow-up commit is not enough. Rewrite history
 (`git filter-repo --path <file> --invert-paths`), force-push, and have
 everyone re-clone.
-
-## Exception: media in `docs/media`
-
-Screenshots and a short clip of a run, chosen by the project owner for the README. Nothing else from the game is stored.

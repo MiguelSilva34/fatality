@@ -1,0 +1,227 @@
+//! D3D12.X on host D3D12.
+//!
+//! D3D12.X records commands from code inlined into the title, which writes
+//! packets into the command list while its put pointer is below a limit and
+//! calls the list's method otherwise. Our lists keep the limits at zero, so
+//! every command arrives here as a call, to be run on host D3D12. The
+//! title's GPU addresses are CPU addresses (console memory is unified).
+//!
+//! [`device`] is the device object titles create, [`dxgi`] its adapter side,
+//! [`resource`] heaps and resources, [`fence`] fences, [`queue`] command
+//! queues, [`list`] command allocators and lists, [`descriptor`]
+//! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
+//! [`signature`] command signatures, [`pipeline`] pipeline states,
+//! [`frame`] frame pacing, [`object`] what all console graphics objects
+//! share, [`console`] which console model the title sees. Planned:
+//! `present` (swap chain).
+
+// A `drop` of a reference drops nothing: a lock meant to be let go there stays held.
+#![deny(dropping_references)]
+
+#[cfg(windows)]
+mod ahead;
+/// Fatality: the game window's title, title-bar stats and icon.
+#[cfg(windows)]
+pub mod brand;
+#[cfg(windows)]
+mod alias_rt;
+mod ambient;
+#[cfg(windows)]
+mod mirror;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod capture;
+#[cfg(windows)]
+mod compose;
+pub mod console;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod copystat;
+
+/// The layer's own allocations through mimalloc (feature `mimalloc`, on by
+/// default for the `victory` program) in builds without `diagnostics` too,
+/// where `copystat`'s counting allocator, which wraps it there, is not built:
+/// without this the release build took every block from the process heap
+/// and its lock, shared with the title's threads and the drivers (a profile
+/// of the submitting thread in the prologue's cell, Ryzen 9 5900X: 8 to 10 %
+/// of its samples in `RtlAllocateHeap`, `RtlReAllocateHeap` and
+/// `RtlSizeHeap`, most under `RawVec` growth).
+/// (From brendanbell87/VIctory-Neo 99650f07, GPL-3.0.)
+#[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod faultbook;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod region;
+#[cfg(windows)]
+mod cores;
+pub mod descriptor;
+pub mod device;
+#[cfg(windows)]
+mod draw;
+#[cfg(windows)]
+pub mod dxr;
+pub mod dxgi;
+#[cfg(windows)]
+mod external;
+pub mod fence;
+pub mod frame;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod book;
+#[cfg(windows)]
+mod gpudetile;
+#[cfg(windows)]
+mod heap_marks;
+#[cfg(windows)]
+mod host;
+/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
+/// (read by the input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A black curtain over the whole picture (`host/curtain.rs`): the free roam mode plays the
+/// story's start behind it.
+pub static CURTAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A switch by its `FATALITY_...` name or its `VICTORY_...` one (`fatality play` turns the
+/// first into the second); empty is unset.
+pub fn flag(name: &str) -> Option<String> {
+    [format!("FATALITY_{name}"), format!("VICTORY_{name}")]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
+/// The process's own sound sessions muted and unmuted (the free roam mode's hidden start).
+#[cfg(windows)]
+pub mod audio_api;
+/// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
+/// module reads the file again when it changes.
+pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+mod indirect;
+#[cfg(windows)]
+mod hlsl;
+mod mesh_rest;
+#[cfg(windows)]
+mod inplace;
+#[cfg(windows)]
+mod port;
+#[cfg(windows)]
+mod land;
+pub mod list;
+pub mod object;
+pub mod pipeline;
+#[cfg(windows)]
+mod picked;
+#[cfg(windows)]
+mod pool;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod popwatch;
+#[cfg(windows)]
+mod primitive;
+pub mod query;
+pub mod queue;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod replay;
+#[cfg(windows)]
+mod census;
+#[cfg(windows)]
+pub mod commit;
+#[cfg(windows)]
+mod residency;
+pub mod resource;
+pub mod ps5save;
+pub mod save_share;
+pub mod root;
+#[cfg(windows)]
+mod safecopy;
+#[cfg(windows)]
+mod sampler;
+#[cfg(windows)]
+mod sampled;
+#[cfg(windows)]
+pub mod shader_cache;
+#[cfg(windows)]
+mod memory;
+#[cfg(windows)]
+mod shadow;
+#[cfg(windows)]
+mod tiles;
+pub mod signature;
+#[cfg(windows)]
+pub mod streamline;
+mod switch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod ab;
+#[cfg(windows)]
+mod tdr;
+#[cfg(windows)]
+mod texture;
+pub mod timeline;
+#[cfg(windows)]
+pub mod titlewrite;
+#[cfg(windows)]
+mod upload;
+#[cfg(windows)]
+mod watch;
+#[cfg(windows)]
+mod texback;
+
+#[cfg(windows)]
+pub use host::on_failure;
+pub use host::log_defrag_counters;
+/// Reserves the address space for memory shaders read by address; call it
+/// first thing, before the process's other allocations can fill [4 GiB, 2^37).
+#[cfg(windows)]
+pub use upload::reserve_space as reserve_upload_space;
+
+/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
+/// off while the title runs (`ab`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn switched(switch: &str) -> Option<bool> {
+    ab::pick(switch)
+}
+
+/// What the frame is at (`copystat::phase`), for the sampling profiler.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn frame_phase() -> u32 {
+    copystat::phase()
+}
+
+/// For a run of the title, not for the tools: the process on the cores with the larger
+/// last-level cache, where a processor has them on one half (`VICTORY_CACHE_CORES`).
+#[cfg(windows)]
+pub fn place_process() {
+    cores::place_process();
+}
+
+/// For a thread of another crate below the frame's in priority (DirectStorage's): on the
+/// half the process was not placed on ([`place_process`]); nothing where it was not.
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    cores::keep_off_the_frames_cores(what);
+}
+
+/// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
+pub fn off_the_frames_cores() -> usize {
+    #[cfg(windows)]
+    {
+        cores::off_the_frames_cores()
+    }
+    #[cfg(not(windows))]
+    {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
+}
+
+/// Frames the title has begun (its frame waits that ended), for logs.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
+#[cfg(windows)]
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+pub use shadow::{
+    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
+};
+#[cfg(windows)]
+pub use watch::{
+    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
+    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+};

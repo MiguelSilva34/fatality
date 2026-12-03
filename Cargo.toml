@@ -12,16 +12,17 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 # Internal crates
-fatality-core = { path = "crates/fatality-core" }
-fatality-pe = { path = "crates/fatality-pe" }
-fatality-loader = { path = "crates/fatality-loader" }
-fatality-hle = { path = "crates/fatality-hle" }
-fatality-gpu = { path = "crates/fatality-gpu" }
-fatality-shader = { path = "crates/fatality-shader" }
-fatality-formats = { path = "crates/fatality-formats" }
-fatality-pipeline = { path = "crates/fatality-pipeline" }
-fatality-game = { path = "crates/fatality-game" }
+victory-core = { path = "crates/victory-core" }
+victory-pe = { path = "crates/victory-pe" }
+victory-loader = { path = "crates/victory-loader" }
+victory-hle = { path = "crates/victory-hle" }
+victory-gpu = { path = "crates/victory-gpu" }
+victory-shader = { path = "crates/victory-shader" }
+victory-formats = { path = "crates/victory-formats" }
+victory-pipeline = { path = "crates/victory-pipeline" }
+victory-game = { path = "crates/victory-game" }
 
 # External crates
 anyhow = "1.0.104"
@@ -37,7 +38,8 @@ windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
-miniz_oxide = "0.9.1"
+# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
@@ -49,7 +51,7 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# Two style lints are let through until the newer code is tidied
+# This fork: two style lints are let through until the newer code is tidied
 # (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
@@ -60,7 +62,7 @@ manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
-# the newer GPU code still lack one.
+# this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
 
 [profile.dev.package."*"]
@@ -70,9 +72,14 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# One unit a crate and inlining across crates: the thread that prepares
+# submissions spends its frame in small calls from victory-gpu into
+# victory-hle and victory-shader and back.
+lto = "thin"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p fatality --features diagnostics`),
+# feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
