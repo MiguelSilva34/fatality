@@ -1,86 +1,162 @@
-# Fatality
+<h1 align="center">Fatality</h1>
 
-**Un port PC (Rust) de la version Xbox Series de GTA VI : le jeu tourne sur un PC
-Windows à partir de vos propres fichiers.**
+<p align="center"><b>Grand Theft Auto VI (Xbox Series version) running natively on Windows PC</b><br>
+from your own copy of the game.</p>
 
-Fatality est basé sur **[VIctory-Neo](https://github.com/KyleS98/VIctory-Neo)** (KyleS98),
-lui-même basé sur **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak) et ses forks.
-Presque tout le code est le leur : chargeur du programme Xbox, runtime des API de la console,
-rendu Direct3D 12, recompilateur de shaders, entrées, audio. Fatality change le nom, la
-fenêtre et le dossier des réglages, ajoute des corrections de performance et un mode « jeu
-libre ». Voir [CREDITS.md](CREDITS.md) et [docs/fatality.md](docs/fatality.md).
+<p align="center"><a href="https://discord.gg/projectfinality">Discord</a></p>
 
-> **Aucun fichier du jeu n'est ici.** Il vous faut votre propre copie de la version Xbox
-> Series v1.0.2.1 du jeu (le dossier qui contient `game_scarlett_master.exe`). Ce projet n'est
-> ni affilié ni approuvé par le développeur ou l'éditeur du jeu, ni par NVIDIA ou AMD. Voir
+<p align="center">
+<b>44 FPS</b> in the story &nbsp;·&nbsp; <b>37 FPS</b> in free roam &nbsp;·&nbsp; free roam mode &nbsp;·&nbsp; DualSense support
+</p>
+
+---
+
+> **No game files are included.** Fatality runs the game's code on your PC from files you own
+> (the Xbox Series v1.0.2.1 folder that contains `game_scarlett_master.exe`). It is not
+> affiliated with or endorsed by Rockstar Games, Take-Two Interactive, NVIDIA or AMD. See
 > [docs/asset-policy.md](docs/asset-policy.md).
 
-## Ce qu'il faut
+## Gallery
 
-- Windows 10 ou 11, 64 bits.
-- Une carte Direct3D 12 avec mesh shaders et shader model 6.6 (NVIDIA RTX 20xx ou plus
-  récente, AMD RX 6000 ou plus récente), pilotes à jour.
-- 32 Go de RAM conseillés, et un SSD.
-- Pour compiler : [Rust](https://rustup.rs) (la version, 1.98.1, est choisie par
-  `rust-toolchain.toml`) et les Visual Studio Build Tools (« Développement Desktop en C++ »).
+<p align="center">
+<img src="docs/media/10-city-downtown.jpg" width="49%"> <img src="docs/media/11-jason-closeup.jpg" width="49%">
+<img src="docs/media/12-lucia-closeup.jpg" width="49%"> <img src="docs/media/14-keys-aerial.jpg" width="49%">
+<img src="docs/media/13-boat-bay.jpg" width="49%"> <img src="docs/media/15-cutscene-boat.jpg" width="49%">
+<img src="docs/media/16-interior-bar.jpg" width="49%"> <img src="docs/media/17-iguana-road.jpg" width="49%">
+</p>
 
-## Compiler
+<p align="center"><sub>Downtown in free roam · Jason in the mangroves · Lucia, prison interview · the Keys from the air ·
+crossing the bay by boat · Jason and Brian on the boat · a bar at night · an iguana on a Leonida road</sub></p>
+
+## Status
+
+**The whole game world renders and the story is playable at 40+ FPS.** Measured on Windows 11,
+NVIDIA RTX 5080 16 GB, Intel i9-14900KF, Series S profile, DLSS Quality, 7-minute runs.
+
+| Scene | Average FPS | 1% low |
+|---|---|---|
+| Story (normal start) | **44.1** | **29.6** |
+| Free roam, in the city | **36.6** | **19.8** |
+
+Compared with VIctory-Neo before the changes below (the previous Fatality release ran the
+prologue at 9.1 FPS):
+
+| Scene | Before | Now | Gain |
+|---|---|---|---|
+| Story, average | 39.6 | 44.1 | +11 % |
+| Story, 1% low | 20.7 | 29.6 | +43 % |
+| Free roam, average | 31.1 | 36.6 | +18 % |
+| Free roam, 1% low | 13.0 | 19.8 | +52 % |
+
+Almost all the long hitches (frames over 100 ms) are gone.
+
+| Area | State |
+|---|---|
+| Boot, menus, profile screen | work |
+| Intro cutscenes, subtitles | play through, lit |
+| Story missions | playable (prison, mangroves, boat, city) |
+| Open world, traffic, police, wanted level | works |
+| HUD, minimap, map, weapon wheel | work |
+| Characters and faces | rendered |
+| Free roam without missions | works (`FATALITY_FREEROAM=1`) |
+| Xbox pads, DualSense, DualShock 4, keyboard | work |
+
+## What's new
+
+- **Based on VIctory-Neo.** Fatality now follows [KyleS98/VIctory-Neo](https://github.com/KyleS98/VIctory-Neo),
+  which brings together the best VIctory forks: the full world on NVIDIA, DLSS and frame
+  generation, faster shader translation, and the world no longer stalls for 30 s on NVIDIA drivers.
+- **Faster memory allocator** (mimalloc) in release builds.
+- **Lazy compares** (from brendanbell87/VIctory-Neo): game buffers are no longer compared
+  again on every frame when nothing has written to them.
+- **Even frame pacing** (from SandBar): frames are presented at a steady rhythm, which removes
+  most of the stutter for a tiny bit of latency. `FATALITY_PRESENT_PACE=0` turns it off.
+- **Free roam mode.** With `FATALITY_FREEROAM=1` the story does not start: no intro, no
+  mission. You start on foot in the city in the afternoon, with the full HUD, minimap, weapon
+  wheel, crosshair and wanted stars. Vehicle trunks open with **G**.
+- **Your own window and settings folder:** "Grand Theft Auto VI" window with an FPS line,
+  settings, logs, caches and saves in `%LOCALAPPDATA%\Fatality`.
+
+## Known issues
+
+- **First launch is long:** the game's shaders are translated for your GPU. Press **F1** →
+  **PRELOAD SHADERS** to prepare them all at once; later runs reuse the cache.
+- **Free roam starts behind a black screen** for about 1 min 40 s, with the sound muted, while
+  the intro is skipped in the background.
+- Some textures arrive late (orange walls or flat faces for a few seconds).
+- Frame rate can dip when the camera turns quickly in dense areas.
+- Steering in cars feels weak (under investigation).
+
+## Requirements
+
+- Windows 10 or 11, 64-bit.
+- A Direct3D 12 GPU with mesh shaders and shader model 6.6 (NVIDIA RTX 20 series or newer, AMD
+  RX 6000 or newer), up-to-date drivers. Tested on an RTX 5080.
+- 32 GB of RAM recommended, and an SSD.
+- Your copy of Grand Theft Auto VI for Xbox Series, version 1.0.2.1.
+- To build: [Rust](https://rustup.rs) (1.98.1, picked by `rust-toolchain.toml`) and the Visual
+  Studio Build Tools ("Desktop development with C++").
+
+## Build
 
 ```powershell
 cargo build --release --locked -p victory
 ```
 
-Le programme arrive dans `target\release\fatality.exe`.
+The program is written to `target\release\fatality.exe`.
 
-## Lancer
+## Run
 
 ```powershell
-target\release\fatality.exe play "<chemin>\game_scarlett_master.exe"
+target\release\fatality.exe play "D:\Games\GTA6\game_scarlett_master.exe"
 ```
 
-Par exemple `fatality.exe play "D:\Jeux\GTA6\game_scarlett_master.exe"`. Rien n'est écrit dans
-le dossier du jeu. Le premier lancement est long : les shaders du jeu sont traduits pour votre
-carte (dans le jeu, **F1** → **PRELOAD SHADERS** les prépare tous d'un coup).
+Nothing is written to the game folder.
 
-Options utiles (voir `fatality.exe play --help` pour la liste complète) :
-
-| Option | Effet |
+| Option | Effect |
 |---|---|
-| `--series-s` | Profil Series S (plus rapide) au lieu de Series X. |
-| `FATALITY_FREEROAM=1` | Jeu libre : l'histoire ne se joue pas, le joueur apparaît à pied en ville (voir [docs/fatality.md](docs/fatality.md#free-roam-sans-mission)). |
-| `FATALITY_FPS_LINE=0` | Pas de compteur d'images en haut à gauche. |
-| `FATALITY_CAPTION_STATS=1` | Les statistiques dans la barre de titre. |
-| `FATALITY_DUALSENSE=1` / `0` | Manettes Sony lues en plus de XInput / pas du tout. |
-| `FATALITY_HOME=<dossier>` | Un autre dossier que `%LOCALAPPDATA%\Fatality`. |
+| `--series-s` | Series S profile (faster) instead of Series X. |
+| `FATALITY_FREEROAM=1` | Free roam: no intro, no mission, on foot in the city (see [docs/fatality.md](docs/fatality.md)). |
+| `FATALITY_FPS_LINE=0` | Hides the FPS line in the top-left corner. |
+| `FATALITY_CAPTION_STATS=1` | Shows the statistics in the title bar. |
+| `FATALITY_DUALSENSE=1` / `0` | Reads Sony pads in addition to XInput / not at all. |
+| `FATALITY_PRESENT_PACE=0` | Turns off even frame pacing. |
+| `FATALITY_HOME=<folder>` | Another folder than `%LOCALAPPDATA%\Fatality`. |
 
-Les options `FATALITY_...` sont des variables d'environnement, par exemple en PowerShell :
+`FATALITY_...` options are environment variables, for example in PowerShell:
 
 ```powershell
 $env:FATALITY_FREEROAM = "1"
-target\release\fatality.exe play "<chemin>\game_scarlett_master.exe" --series-s
+target\release\fatality.exe play "D:\Games\GTA6\game_scarlett_master.exe" --series-s
 ```
 
-Chaque réglage `VICTORY_X` de VIctory-Neo peut aussi s'écrire `FATALITY_X` (qui l'emporte).
-Tout ce que Neo sait faire (DLSS, génération d'images, `--set`, clavier et souris...) est
-décrit dans [docs/README-neo.md](docs/README-neo.md), avec `fatality.exe` à la place de
+`fatality.exe play --help` lists every option. Every VIctory-Neo setting `VICTORY_X` can also
+be written `FATALITY_X` (which wins). DLSS, frame generation, `--set`, keyboard and mouse are
+described in [docs/README-neo.md](docs/README-neo.md), with `fatality.exe` in place of
 `victory.exe`.
 
-## En jeu
+### In game
 
-| Touche | Effet |
+| Key | Effect |
 |---|---|
-| **F1** | Menu des réglages (graphismes, DLSS, FPS, préchargement des shaders...). |
-| **F3** | Panneau de statistiques. |
+| **F1** | Settings menu (graphics, DLSS, FPS limit, shader preloading...). |
+| **F3** | Statistics panel. |
+| **G** | Opens the trunk of the nearest vehicle (free roam). |
 
-Réglages, journaux, caches et sauvegardes : `%LOCALAPPDATA%\Fatality`.
+Xbox controllers work directly. The DualSense, DualSense Edge and DualShock 4 are read by
+Fatality itself (USB or Bluetooth), without DS4Windows.
 
-Manettes : les manettes Xbox marchent directement ; la DualSense, la DualSense Edge et la
-DualShock 4 sont lues par Fatality lui-même (USB ou Bluetooth), sans DS4Windows.
+## Credits
 
-## Licence
-
-GPL-3.0-or-later, comme VIctory et VIctory-Neo : voir [LICENSE](LICENSE). Le seul fichier non
-couvert est nommé dans [docs/asset-policy.md](docs/asset-policy.md). Les crédits sont dans
+Fatality is a fork of **[VIctory-Neo](https://github.com/KyleS98/VIctory-Neo)** (KyleS98), itself
+built on **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak) and its forks. Almost all
+of the code is theirs: the Xbox program loader, the console API runtime, the Direct3D 12
+renderer, the shader recompiler, input and audio. Every project and author is listed in
 [CREDITS.md](CREDITS.md).
 
-Une grande partie de ce code, à chaque maillon de la chaîne, a été écrite avec l'aide d'une IA.
+## License
+
+GPL-3.0-or-later, like VIctory and VIctory-Neo: see [LICENSE](LICENSE). The only file not
+covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+
+Much of this code, at every link of the chain, was written with the help of AI.
