@@ -76,6 +76,8 @@ mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The F2 mod menu's content and state (`host/modmenu.rs`, `FATALITY_MOD_MENU=1`).
+pub mod modmenu_api;
 /// A black curtain over the whole picture (`host/curtain.rs`): the free roam mode plays the
 /// story's start behind it.
 pub static CURTAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

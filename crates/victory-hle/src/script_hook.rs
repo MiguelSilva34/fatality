@@ -1,5 +1,6 @@
-//! A hook into the title's script natives, for the free roam mode (`FATALITY_FREEROAM=1`)
-//! and for finding out which native does what (`FATALITY_NATIVE_TRACE=<file>`).
+//! A hook into the title's script natives, for the free roam mode (`FATALITY_FREEROAM=1`), the
+//! F2 mod menu (`FATALITY_MOD_MENU=1`) and for finding out which native does what
+//! (`FATALITY_NATIVE_TRACE=<file>`).
 //!
 //! Every script native of the title (build 1.0.2.1: 6,8xx of them) is a small handler
 //! `fn(ctx)` with `ctx = { args: *mut u64, ret: *mut u64, mode: i32 }`. The handler of each
@@ -351,6 +352,12 @@ type Job = (usize, Box<dyn FnOnce() + Send>);
 static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The mod menu's tick (god mode, never wanted, noclip): about every 50 ms on a script thread,
+/// while [`TICK_ON`].
+static TICK: Mutex<Option<Box<dyn FnMut() + Send>>> = Mutex::new(None);
+static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+/// The mod menu's tick runs ([`set_tick`]); the menu turns it on and off.
+pub static TICK_ON: AtomicBool = AtomicBool::new(false);
 /// Runs about every 15 ms on a script thread (the free roam mode).
 static FRAME_TICK: Mutex<Vec<Box<dyn FnMut() + Send>>> = Mutex::new(Vec::new());
 static LAST_FRAME_TICK: AtomicU64 = AtomicU64::new(0);
@@ -368,6 +375,12 @@ pub fn run_on_script_thread(job: impl FnOnce() + Send + 'static) {
 pub fn run_in_space(space: usize, job: impl FnOnce() + Send + 'static) {
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push((space, Box::new(job)));
     PENDING.fetch_add(1, Ordering::Release);
+}
+
+/// `tick` runs about every 50 ms on a script thread while [`TICK_ON`] (the mod menu; replaces
+/// the one before).
+pub fn set_tick(tick: impl FnMut() + Send + 'static) {
+    *TICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(tick));
 }
 
 /// `tick` runs about every 15 ms on a script thread, after those added before (the free roam
@@ -580,7 +593,7 @@ fn run_ours() {
         let jobs: Vec<Job> = {
             let mut all = JOBS.lock().unwrap_or_else(|e| e.into_inner());
             let (now, later): (Vec<Job>, Vec<Job>) = std::mem::take(&mut *all).into_iter().partition(|(sp, _)| {
-                *sp == 0 || *sp == here
+                *sp == 0 || *sp == here || (*sp == VEHICLE_SPACE_ANY && vehicle_space_ok(here))
             });
             *all = later;
             now
@@ -601,6 +614,15 @@ fn run_ours() {
                     tracing::warn!("a frame tick panicked");
                 }
             }
+        }
+    }
+    if TICK_ON.load(Ordering::Relaxed) && t.saturating_sub(LAST_TICK.load(Ordering::Relaxed)) >= 50 {
+        LAST_TICK.store(t, Ordering::Relaxed);
+        if let Ok(mut tick) = TICK.try_lock()
+            && let Some(tick) = tick.as_mut()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(tick)).is_err()
+        {
+            tracing::warn!("the mod menu's tick panicked");
         }
     }
     OURS.with(|o| o.set(false));
@@ -679,6 +701,9 @@ extern "C" fn on_lock(ret: usize, rsi: usize, _rbx: usize, slot: usize) {
             count_enter(i as u32, ctx);
         }
         watch_enter(n, i, ctx, slot);
+        if n.list[i].hash == ASYNC_VEHICLE {
+            learn_space(ctx, 13, &VEHICLE_SPACE);
+        }
     }
     if !TRACING.load(Ordering::Relaxed) {
         return;
@@ -741,7 +766,7 @@ extern "C" fn on_unlock() {
     }
     // Between natives, at the outermost level: our own work.
     if STACK.with(|s| s.borrow().is_empty())
-        && (PENDING.load(Ordering::Relaxed) > 0 || FRAME_TICK_ON.load(Ordering::Relaxed))
+        && (PENDING.load(Ordering::Relaxed) > 0 || FRAME_TICK_ON.load(Ordering::Relaxed) || TICK_ON.load(Ordering::Relaxed))
     {
         run_ours();
     }
@@ -944,6 +969,62 @@ fn watch_leave(i: u32, ctx: usize) {
     watch_write(t);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The mod menu's vehicles: the title's asynchronous vehicle maker takes a task type token that
+// only resolves in some scripts' type spaces, so the menu's call waits for such a script.
+
+/// VI_CREATE_VEHICLE_ASYNC, build 1.0.2.1.
+pub const ASYNC_VEHICLE: u64 = 0xe964952958def7b3;
+/// The vehicle task's type token and its type's identity (the type descriptor's qword at +0x10)
+/// in build 1.0.2.1: the title's own calls passed 0xb0fd, which resolves to the `Task` type
+/// with that identity in the scripts' space.
+pub const VEHICLE_TOKEN: u32 = 0xb0fd;
+const VEHICLE_TASK_TYPE_ID: u64 = 0xb160_382e_3f59_ff92;
+/// For [`run_in_space`]: any script whose type space has the vehicle task type.
+pub const VEHICLE_SPACE_ANY: usize = 1;
+
+/// The vehicle task's token resolves, in type space `space`, to the vehicle task type.
+pub fn vehicle_space_ok(space: usize) -> bool {
+    // The answer per space is kept: a job waiting for such a space asks at every native.
+    static SEEN: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+    if let Some(&(_, ok)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(s, _)| *s == space) {
+        return ok;
+    }
+    let token = VEHICLE_SPACE.lock().unwrap_or_else(|e| e.into_inner()).map_or(VEHICLE_TOKEN, |(_, t)| t);
+    // SAFETY: a type descriptor the title's tables point at.
+    let ok = token_type(space, token).is_some_and(|d| unsafe { ((d + 0x10) as *const u64).read() } == VEHICLE_TASK_TYPE_ID);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 256 {
+        seen.push((space, ok));
+    }
+    ok
+}
+
+/// The type space and token of the title's own last call of [`ASYNC_VEHICLE`].
+pub static VEHICLE_SPACE: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+/// Notes the running script's type space and the call's token (argument cell `cell`).
+fn learn_space(ctx: usize, cell: usize, into: &Mutex<Option<(usize, u32)>>) {
+    if !readable(ctx) {
+        return;
+    }
+    // SAFETY: a handler's context: its arguments.
+    let token = unsafe {
+        let args = (ctx as *const usize).read();
+        if !readable(args) {
+            return;
+        }
+        ((args + cell * 8) as *const u32).read()
+    };
+    if let Some((_, space)) = script_space() {
+        let mut v = into.lock().unwrap_or_else(|e| e.into_inner());
+        if v.is_none() {
+            tracing::info!(space = format_args!("{space:#x}"), token = format_args!("{token:#x}"), "mod menu: the title created a vehicle; its script space is noted");
+        }
+        *v = Some((space, token));
+    }
+}
+
 fn write_trace() {
     let (Some(n), Some(tr)) = (natives(), TRACE.get()) else { return };
     let mut out = String::new();
@@ -1074,8 +1155,8 @@ unsafe fn write_code(at: usize, bytes: &[u8]) -> bool {
     true
 }
 
-/// Finds the natives and hooks their lock, when the free roam mode or the research aids ask
-/// for it.
+/// Finds the natives and hooks their lock, when the free roam mode, the mod menu or the
+/// research aids ask for it.
 ///
 /// # Safety
 /// `base` is the title's image, mapped, bound and not yet running.
@@ -1085,7 +1166,9 @@ pub unsafe fn install(base: usize) {
     let repl = victory_gpu::flag("NATIVE_REPL").is_some() || victory_gpu::flag("NATIVE_WATCH").is_some();
     // Free roam (`FATALITY_FREEROAM=1`): the story's scripts stopped.
     let freeroam = crate::freeroam::wanted();
-    if trace.is_none() && scan_at.is_none() && !repl && !freeroam {
+    // The F2 mod menu (`FATALITY_MOD_MENU=1`).
+    let menu = victory_gpu::modmenu_api::wanted();
+    if trace.is_none() && scan_at.is_none() && !repl && !freeroam && !menu {
         return;
     }
     // SAFETY: as the caller promises.
@@ -1148,6 +1231,9 @@ pub unsafe fn install(base: usize) {
             tracing::warn!("script hook: the hook could not be written");
             return;
         }
+    }
+    if menu {
+        crate::trainer::start();
     }
     if freeroam {
         crate::freeroam::hooked();

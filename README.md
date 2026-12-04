@@ -69,6 +69,38 @@ the settings, **F3** the statistics. Settings, logs and saves live in `%LOCALAPP
 > or Windows says "Access denied", check the quarantine. `cargo` not found: reopen PowerShell
 > after step 2. More options are under [Run](#run).
 
+## Christmas update: mod menu
+
+🎄 Fatality now has an in-game **mod menu for single player**, opened with **F2**. It is off
+by default; turn it on before you start the game:
+
+```powershell
+$env:FATALITY_MOD_MENU = "1"
+target\release\fatality.exe play "D:\Games\GTA6\game_scarlett_master.exe" --series-s
+```
+
+| Key | Pad | In the menu |
+|---|---|---|
+| **F2** | **View + D-pad Right** | Show or hide the menu |
+| **Up / Down** | D-pad | Pick a line (hold to scroll) |
+| **Enter** | **A** | Run the line or open the page |
+| **Backspace / Esc** | **B** | Back one page (closes the menu on the first page) |
+
+While the menu is shown the game gets neither the keyboard nor the pad. What it does:
+
+- **Player:** god mode, heal (full health, the six vitals, blood cleared), never wanted,
+  noclip (ZQSD or WASD to move, Space up, Ctrl down, Shift faster), your position.
+- **Teleport:** to the map waypoint, save a position and come back to it, 10 m forward, 30 m up.
+- **Vehicles:** repair the one you are in, spawn a vehicle in front of you (two named ones, a
+  random one, or any model from the game's own list).
+- **Weapons:** infinite ammo, refill the weapon in hand.
+- **World:** time of day (morning, noon, evening, night), two weather types, random weather,
+  slow motion.
+
+The menu's labels are in French. Lines shown greyed out ("BIENTOT", soon) do nothing yet.
+Every action calls the game's own script functions locally: **single player only**, nothing is
+sent over the network and the save is not edited.
+
 ## Gallery
 
 <p align="center">
@@ -116,6 +148,9 @@ Almost all the long hitches (frames over 100 ms) are gone.
 
 ## What's new
 
+- **Christmas update: the F2 mod menu** (`FATALITY_MOD_MENU=1`, single player): god mode,
+  heal, never wanted, noclip, teleports, vehicle repair and spawning, infinite ammo, time,
+  weather and slow motion. See [Christmas update](#christmas-update-mod-menu).
 - **Based on VIctory-Neo.** Fatality now follows [KyleS98/VIctory-Neo](https://github.com/KyleS98/VIctory-Neo),
   which brings together the best VIctory forks: the full world on NVIDIA, DLSS and frame
   generation, faster shader translation, and the world no longer stalls for 30 s on NVIDIA drivers.
@@ -170,6 +205,7 @@ Nothing is written to the game folder.
 |---|---|
 | `--series-s` | Series S profile (faster) instead of Series X. |
 | `FATALITY_FREEROAM=1` | Free roam: no intro, no mission, on foot in the city (see [docs/fatality.md](docs/fatality.md)). |
+| `FATALITY_MOD_MENU=1` | The F2 mod menu for single player (off by default; see [Christmas update](#christmas-update-mod-menu)). |
 | `FATALITY_FPS_LINE=0` | Hides the FPS line in the top-left corner. |
 | `FATALITY_CAPTION_STATS=1` | Shows the statistics in the title bar. |
 | `FATALITY_DUALSENSE=1` / `0` | Reads Sony pads in addition to XInput / not at all. |
@@ -193,6 +229,7 @@ described in [docs/README-neo.md](docs/README-neo.md), with `fatality.exe` in pl
 | Key | Effect |
 |---|---|
 | **F1** | Settings menu (graphics, DLSS, FPS limit, shader preloading...). |
+| **F2** | Mod menu, with `FATALITY_MOD_MENU=1` (single player). |
 | **F3** | Statistics panel. |
 | **G** | Opens the trunk of the nearest vehicle (free roam). |
 

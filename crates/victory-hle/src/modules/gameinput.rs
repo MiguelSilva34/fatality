@@ -2699,7 +2699,8 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                || victory_gpu::modmenu_api::MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let buttons = if menu_open {
                 0
             } else {
@@ -2813,6 +2814,10 @@ mod host {
             }
             #[allow(unused_mut)]
             let mut pad = self.pads[slot]?;
+            // The F2 trainer menu reads the pad itself while it is shown: the title sees it idle.
+            if victory_gpu::modmenu_api::MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some(PadState::default());
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -2829,7 +2834,9 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                || victory_gpu::modmenu_api::MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return Vec::new();
             }
             let mut down = scripted();

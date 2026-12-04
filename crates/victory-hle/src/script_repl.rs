@@ -12,6 +12,8 @@
 //! car [any]                        the nearest car (a parked one first), kept as $car
 //! behind [<m>]                     the player put that far behind $car, facing it
 //! trunk                            the trunk of the car the player stands behind, opened or shut
+//! menu <key> ...                   keys for the F2 mod menu, as if pressed: F2 Up Down Left
+//!                                  Right Enter Back (`FATALITY_MOD_MENU=1`)
 //! ```
 //! Arguments: `ped` (the player's ped, two slots), `$name` (two slots), `$name.<k>` (one),
 //! hex `0x...`, decimal, `1.5f`, `v(x,y,z)` (two slots), `h(text)` (its joaat hash).
@@ -230,6 +232,12 @@ unsafe fn run(line: &str) -> Vec<String> {
                 for (h, r) in snaps.get(name).ok_or("no such snapshot")? {
                     out.push(format!("= {h:016x}: {} {}", hex(r[0]), hex(r[1])));
                 }
+            }
+            Some("menu") => {
+                // Keys for the F2 mod menu, as if pressed (read at the next presented frame).
+                let keys: Vec<String> = words.map(str::to_owned).collect();
+                out.push(format!("= menu keys {}", keys.join(" ")));
+                victory_gpu::modmenu_api::INJECTED.lock().unwrap_or_else(|e| e.into_inner()).extend(keys);
             }
             Some("space") => {
                 let sp = crate::script_hook::script_space();

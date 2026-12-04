@@ -23,11 +23,15 @@ pub mod modules;
 pub mod mousehook;
 mod registry;
 pub mod runtime;
-/// A hook into the title's script natives (the free roam mode, the research aids).
+/// A hook into the title's script natives (the free roam mode, the F2 mod menu, the research
+/// aids).
 #[cfg(windows)]
 pub mod script_hook;
 #[cfg(windows)]
 mod script_repl;
+/// The F2 mod menu's pages and actions (`FATALITY_MOD_MENU=1`, single player).
+#[cfg(windows)]
+mod trainer;
 /// The player's ped and position, through the title's script natives.
 #[cfg(windows)]
 mod player;

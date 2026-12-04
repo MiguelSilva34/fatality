@@ -428,7 +428,8 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
-        // The hook into the script natives, for the free roam mode (`FATALITY_FREEROAM=1`).
+        // The hook into the script natives, for the free roam mode (`FATALITY_FREEROAM=1`) and the
+        // F2 mod menu (`FATALITY_MOD_MENU=1`).
         // SAFETY: as above.
         unsafe { victory_hle::script_hook::install(image.base()) };
     }

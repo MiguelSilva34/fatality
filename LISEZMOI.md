@@ -22,6 +22,10 @@ Le guide complet est [README.md](README.md). En bref :
 4. En jeu : **F1** pour les réglages, **F3** pour les statistiques. Réglages, journaux et
    sauvegardes : `%LOCALAPPDATA%\Fatality`.
 
+**Mise à jour de Noël 🎄 :** un menu de triche pour le jeu solo s'ouvre avec **F2** si vous
+mettez d'abord `$env:FATALITY_MOD_MENU = "1"` (désactivé par défaut) : mode dieu, soins, jamais
+recherché, noclip, téléportations, véhicules, munitions, heure, météo et ralenti.
+
 > Un antivirus peut mettre en quarantaine un `.exe` qui vient d'être compilé. Si
 > `fatality.exe` disparaît ou si Windows dit « Accès refusé », regardez sa quarantaine.
 

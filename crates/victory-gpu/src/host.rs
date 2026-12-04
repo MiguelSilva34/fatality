@@ -4872,6 +4872,7 @@ pub(crate) mod indirects;
 mod font;
 mod lazy;
 mod menu;
+mod modmenu;
 mod pace;
 mod curtain;
 mod panel;
@@ -10906,6 +10907,8 @@ struct Presenter {
     advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// The F2 mod menu (`FATALITY_MOD_MENU=1`).
+    modmenu: modmenu::ModMenu,
     /// The free roam mode's black curtain (`crate::CURTAIN`).
     curtain: curtain::Curtain,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
@@ -10951,6 +10954,7 @@ impl Presenter {
         self.panel.frame(self.meter.line_due());
         self.advisor.frame();
         self.menu.frame();
+        self.modmenu.frame();
         self.meter.frame(self.hwnd);
         showing.end();
     }
@@ -12031,6 +12035,7 @@ impl Host {
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
+            p.modmenu.draw(self, copy, &back, (width, height), format);
             p.curtain.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -12226,6 +12231,7 @@ impl Host {
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
+                modmenu: modmenu::ModMenu::new(),
                 curtain: curtain::Curtain::default(),
                 tearing,
                 presents_tearing: tearing,
