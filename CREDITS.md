@@ -25,6 +25,13 @@ sont gardées telles quelles.
 - **[modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi)** : la NativeDB
   (CC BY 4.0) d'où viennent les hachages et les arguments des natives utilisées par le jeu
   libre.
+- Le menu F2 (version 2) reprend le trainer de Fatality-Neo (notre code) et, crédités dans
+  `crates/victory-hle/src/trainer.rs` : **modpapi/scripthook-vi** (NativeDB et noms des
+  véhicules et des kits, CC BY 4.0), **edupode/Xbox-game-trainer** (GPL-3.0, « Xbox Game
+  Trainer by edupode » : gardes du corps, lieux), **RomanFama592/victory-probe-mod** (GPL-3.0 :
+  lieux), **viper-community/viper** et **tsuremen2/MandyMenu** (GPL-3.0 : clés des
+  personnages), **yrndeen/ghst-trainer** et **Keel62155/VIctoryTrainer** (GPL-3.0 : usage de
+  natives), **0x000NULL/vicehook** (MIT : noms des météos, super saut, balles explosives).
 - **[dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker)**,
   **[NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline)** et
   **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** : DLSS,

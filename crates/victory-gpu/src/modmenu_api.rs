@@ -328,20 +328,31 @@ impl Settings {
     }
 }
 
+/// Settings are changed in memory only (other crates' tests).
+pub static NO_SAVE: AtomicBool = AtomicBool::new(false);
+
 /// Sets a setting and writes the file (off the caller's thread).
 pub fn save_setting(key: &str, value: Option<String>) {
-    let text = {
+    // Writes run off this thread; a later one holds every change, so an older one that comes
+    // after it is skipped (the count is taken with the text, under the same lock).
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WRITING: Mutex<()> = Mutex::new(());
+    let (text, turn) = {
         let mut s = settings().lock().unwrap_or_else(|e| e.into_inner());
         if !s.set(key, value) {
             return;
         }
-        s.text()
+        (s.text(), GEN.fetch_add(1, Ordering::SeqCst) + 1)
     };
-    if cfg!(test) {
+    if cfg!(test) || NO_SAVE.load(Ordering::Relaxed) {
         return;
     }
     let Some(path) = settings_file() else { return };
     std::thread::spawn(move || {
+        let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if GEN.load(Ordering::SeqCst) != turn {
+            return;
+        }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

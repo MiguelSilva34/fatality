@@ -130,6 +130,7 @@ impl Gpu {
 
     /// Records the changed rows' upload and the parts' drawing onto `back` (in the
     /// copy-destination state, left so).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(&mut self, host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, screen: (u32, u32), format: DXGI_FORMAT, sheet: &Canvas, parts: &[Part]) {
         let Some(bpp) = bytes_per_pixel(format) else { return };
         if self.blend.is_none() && self.card.as_ref().is_none_or(|c| c.1 != format) {

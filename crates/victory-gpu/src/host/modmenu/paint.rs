@@ -343,7 +343,7 @@ impl Painter {
             let x = h.x as f32 + step * (k as f32 + 0.5);
             let sag = ((k as f32 + 0.5) / n as f32 * std::f32::consts::PI * 4.0).sin().abs() * lay.p(2.0) as f32;
             let colour = lights[k as usize % 3];
-            let on = (k + lit) % 4 != 0;
+            let on = !(k + lit).is_multiple_of(4);
             let rad = lay.p(2.2) as f32;
             if on {
                 c.disc(x, foot - sag, rad * 2.2, colour.alpha(45));
@@ -401,6 +401,7 @@ impl Painter {
 }
 
 /// A key drawn as a chip: where it ends.
+#[allow(clippy::too_many_arguments)]
 fn chip(c: &mut Canvas, f: &Font, x: i32, band: i32, band_h: i32, rs: i32, key: &str, colour: Rgba) -> i32 {
     let w = f.width(key) + 6 * rs;
     let h = (f.ascent as f32 * 0.72) as i32 + 6 * rs;
@@ -650,9 +651,7 @@ mod tests {
                     let mix = |c: usize| -> u8 { (((s >> (8 * c)) & 0xff) + bg[c] * (255 - a) / 255).min(255) as u8 };
                     bmp.extend_from_slice(&[mix(2), mix(1), mix(0)]);
                 }
-                for _ in w * 3..row {
-                    bmp.push(0);
-                }
+                bmp.resize(bmp.len() + row - w * 3, 0);
             }
             std::fs::write(std::path::Path::new(&dir).join(format!("theme{th}.bmp")), bmp).unwrap();
         }
