@@ -379,10 +379,46 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    Some(match crate::streamline::shown_per_frame() {
+    let line = match crate::streamline::shown_per_frame() {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
+    };
+    let (used, budget) = crate::residency::shared_seen();
+    let memory = fps_memory(crate::residency::shared_level(), used, budget, crate::residency::commit_left_lately(), low_profile());
+    Some(match memory {
+        Some(memory) => {
+            let mut line = format!("{line}  {memory}");
+            line.truncate(COLUMNS as usize);
+            line
+        }
+        None => line,
     })
+}
+
+/// Whether `fatality play` chose the low memory profile (`VICTORY_MEMORY_PROFILE=low`, a PC of
+/// 16 GB): the FPS line then always says the memory.
+fn low_profile() -> bool {
+    static LOW: OnceLock<bool> = OnceLock::new();
+    *LOW.get_or_init(|| std::env::var_os("VICTORY_MEMORY_PROFILE").is_some_and(|v| v == "low"))
+}
+
+/// The memory on the FPS line: the PC memory shared with the card, in use of its budget, and the
+/// commit left. Said with the low profile (`always`), with the shared memory at 80 % of its
+/// budget or more, or with under 2 GB of commit left; else nothing, as before.
+fn fps_memory(level: u8, used: u64, budget: u64, left: Option<u64>, always: bool) -> Option<String> {
+    let short = left.is_some_and(|left| left < 2 << 30);
+    if !(always || level >= 1 || short) {
+        return None;
+    }
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let mut parts = Vec::new();
+    if budget > 0 {
+        parts.push(format!("SHARED {:.1}/{:.1}{}", gb(used), gb(budget), super::panel::shared_word(level)));
+    }
+    if let Some(left) = left {
+        parts.push(format!("COMMIT {:.1} GB", gb(left)));
+    }
+    (!parts.is_empty()).then(|| parts.join("  "))
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -1366,6 +1402,19 @@ mod binds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The FPS line says the memory with the low profile or when it runs short, else nothing.
+    #[test]
+    fn the_fps_line_says_the_memory_when_it_matters() {
+        let gib = 1u64 << 30;
+        assert_eq!(fps_memory(0, 4 * gib, 7 * gib, Some(6 * gib), false), None);
+        assert_eq!(fps_memory(0, 4 * gib, 7 * gib, Some(6 * gib), true).as_deref(), Some("SHARED 4.0/7.0  COMMIT 6.0 GB"));
+        assert_eq!(fps_memory(1, 6 * gib, 7 * gib, Some(6 * gib), false).as_deref(), Some("SHARED 6.0/7.0 HIGH  COMMIT 6.0 GB"));
+        assert_eq!(fps_memory(0, 0, 0, Some(gib), false).as_deref(), Some("COMMIT 1.0 GB"));
+        assert_eq!(fps_memory(0, 0, 0, None, true), None);
+        let line = format!("FPS: 144.0  FG: 576.0  {}", fps_memory(2, 28 * gib, 28 * gib, Some(99 * gib), true).unwrap());
+        assert!(line.len() <= COLUMNS as usize, "{line}");
+    }
 
     /// A mark that lands ends the warm-up; one that cannot (here, beside a
     /// file of the same name) does not: the launcher arms a new warm-up

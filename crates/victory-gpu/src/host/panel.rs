@@ -217,9 +217,14 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `output` the picture's size.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Host) -> Vec<String> {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (_, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let [budget, used, shared_budget, shared] = host.video_memory().unwrap_or_default();
+    let [ram, vram] = memory_lines(
+        private,
+        crate::residency::commit_left(),
+        [budget, used, crate::residency::shared_budget(shared_budget), shared],
+        crate::residency::shared_level(),
+    );
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
     let console = match crate::console::current() {
@@ -242,9 +247,39 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Hos
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        ram,
+        vram,
     ]
+}
+
+/// The word for how full the PC memory shared with the card is (`crate::residency::shared_level`).
+pub(super) fn shared_word(level: u8) -> &'static str {
+    match level {
+        2 => " FULL",
+        1 => " HIGH",
+        _ => "",
+    }
+}
+
+/// The two memory lines: the process's private bytes and the commit left to the PC; the card's
+/// memory, and the PC memory it shares (DXGI's non-local group), each in use of its budget (GB).
+/// With 16 GB the shared budget (some 7 GB) and the commit are what run out (`recherche-ram`),
+/// so a player can send them.
+fn memory_lines(private: u64, left: Option<u64>, [budget, used, shared_budget, shared]: [u64; 4], level: u8) -> [String; 2] {
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let ram = match left {
+        Some(left) => format!("RAM {:.1} GB  COMMIT LEFT {:.1} GB", gb(private), gb(left)),
+        None => format!("RAM {:.1} GB", gb(private)),
+    };
+    let vram = format!(
+        "VRAM {:.1}/{:.1}  SHARED {:.1}/{:.1}{}",
+        gb(used),
+        gb(budget),
+        gb(shared),
+        gb(shared_budget),
+        shared_word(level)
+    );
+    [ram, vram]
 }
 
 /// The buffers of a box that size and format.
@@ -727,6 +762,21 @@ mod tests {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
             }
         }
+    }
+
+    /// The memory lines say the commit left and the shared group's use of its budget, and fit.
+    #[test]
+    fn the_memory_lines_say_the_commit_left_and_the_shared_budget() {
+        let gib = 1u64 << 30;
+        let [ram, vram] = memory_lines(9 * gib, Some(3 * gib / 2), [8 * gib, 7 * gib, 7 * gib, 6 * gib], 1);
+        assert_eq!(ram, "RAM 9.0 GB  COMMIT LEFT 1.5 GB");
+        assert_eq!(vram, "VRAM 7.0/8.0  SHARED 6.0/7.0 HIGH");
+        let [ram, vram] = memory_lines(9 * gib, None, [0; 4], 0);
+        assert_eq!((ram.as_str(), vram.as_str()), ("RAM 9.0 GB", "VRAM 0.0/0.0  SHARED 0.0/0.0"));
+        let [ram, vram] = memory_lines(250 * gib, Some(250 * gib), [48 * gib, 48 * gib, 120 * gib, 120 * gib], 2);
+        assert!(ram.len() <= COLUMNS as usize, "{ram}");
+        assert!(vram.len() <= COLUMNS as usize, "{vram}");
+        assert!(vram.ends_with(" FULL"));
     }
 
     /// The frame generation line fits the box and says what is shown.

@@ -667,6 +667,11 @@ pub(crate) fn keep_freed() -> bool {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 /// With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    // The PC memory shared with the card at 80 % of its budget or more: what is idle goes soon,
+    // as with the PC's memory short.
+    if crate::residency::shared_level() >= 1 {
+        return 2_000;
+    }
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -737,7 +742,9 @@ fn sweep() {
     crate::book::check();
     let began = std::time::Instant::now();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if let Some(why) = crate::residency::take_emergency() {
+        emergency_release(why);
+    } else if crate::residency::pressured() {
         trim_spare_uploads();
         trim_spare_chunks();
     }
@@ -2907,8 +2914,41 @@ fn trim_spare_uploads() {
 /// 5-minute session). With memory short they all go, as before: on a
 /// 16 GB PC keeping them cost some 40 ms a frame of waits for flights
 /// (PR #57).
+/// In an emergency release, or with the PC memory shared with the card full (where the spare
+/// chunks are), none are kept.
 fn keeps_under_pressure() -> bool {
-    crate::residency::physical_free() >= 8 << 30
+    !crate::residency::in_emergency()
+        && crate::residency::shared_level() < 2
+        && crate::residency::physical_free() >= 8 << 30
+}
+
+/// The emergency release (`crate::residency::emergency`): the spare upload and scratch chunks,
+/// the kept snapshot buffers and mimalloc's free pages go back to Windows at once, on top of
+/// what the sweep's other steps let go (with the commit or the shared group critical, no empty
+/// pool block is kept). Says once what it freed (at most 100 lines a run).
+fn emergency_release(why: &str) {
+    let before = crate::residency::commit_left().unwrap_or(0);
+    let (shared_before, budget) = crate::residency::shared_seen();
+    trim_spare_uploads();
+    trim_spare_chunks();
+    let snapshots = crate::shadow::drop_snapshot_pool();
+    crate::residency::collect_allocator();
+    let after = crate::residency::commit_left().unwrap_or(0);
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 100 {
+        tracing::warn!(
+            target: "victory_gpu::memory",
+            commit_left_before_mb = before >> 20,
+            commit_left_after_mb = after >> 20,
+            snapshot_buffers_mb = snapshots >> 20,
+            shared_in_use_mb = shared_before >> 20,
+            shared_budget_mb = budget >> 20,
+            "emergency release of memory ({why}): spare chunks, {} MB of kept snapshot buffers and the allocator's free pages given back; commit left {} MB, then {} MB",
+            snapshots >> 20,
+            before >> 20,
+            after >> 20
+        );
+    }
 }
 
 /// [`trim_spare_chunks`] for a hard flush (F7).

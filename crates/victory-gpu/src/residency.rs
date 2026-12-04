@@ -1,12 +1,25 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// How full the PC memory the card shares is (DXGI's non-local group, [`next_shared_level`]):
+/// 0 room, 1 high (from 80 % of its budget), 2 full (from 92 %).
+static SHARED_LEVEL: AtomicU8 = AtomicU8::new(0);
+/// That group's use and budget at the last look ([`refresh`]; the budget with
+/// `VICTORY_SHARED_BUDGET_MB` if lower), for the F3 panel and the FPS line.
+static SHARED_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// When the last emergency release was asked for ([`emergency`], `coarse_ms`; 0: never), and
+/// whether the sweep has yet to make it.
+static EMERGENCY_AT: AtomicU64 = AtomicU64::new(0);
+static EMERGENCY_PENDING: AtomicBool = AtomicBool::new(false);
+/// Why: 1 the card's driver refused memory, 2 the commit left fell under 1.5 GB, 3 the shared
+/// group is full, 4 a snapshot of title memory was refused.
+static EMERGENCY_WHY: AtomicU8 = AtomicU8::new(0);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -23,6 +36,60 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        emergency(1);
+    }
+}
+
+/// Asks the next sweep (`crate::host`, once a second) for the emergency release: every spare
+/// upload chunk and scratch chunk, the kept snapshot buffers, the empty pool blocks and the
+/// allocator's free pages go back to Windows at once. `why`: see [`EMERGENCY_WHY`]. Allocates
+/// nothing (an allocation that failed may call it).
+pub(crate) fn emergency(why: u8) {
+    EMERGENCY_AT.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+    EMERGENCY_WHY.store(why, Ordering::Relaxed);
+    EMERGENCY_PENDING.store(true, Ordering::Relaxed);
+}
+
+/// The emergency release asked for since the last call, if any, and why (at most one in five
+/// seconds is made: one that comes sooner waits for the sweep after).
+pub(crate) fn take_emergency() -> Option<&'static str> {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    if !EMERGENCY_PENDING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let now = crate::host::coarse_ms();
+    let made = MADE.load(Ordering::Relaxed);
+    if made != 0 && now.saturating_sub(made) < 5_000 {
+        return None;
+    }
+    MADE.store(now.max(1), Ordering::Relaxed);
+    EMERGENCY_PENDING.store(false, Ordering::Relaxed);
+    Some(match EMERGENCY_WHY.load(Ordering::Relaxed) {
+        1 => "the card's driver refused memory (E_OUTOFMEMORY)",
+        2 => "the commit left fell under 1.5 GB",
+        3 => "the PC memory shared with the card is at 92 % of its budget",
+        4 => "a snapshot of title memory was refused",
+        _ => "asked",
+    })
+}
+
+/// Whether an emergency release was asked for in the last five seconds: spares are then not
+/// kept at all (`crate::host::keeps_under_pressure`).
+pub(crate) fn in_emergency() -> bool {
+    let at = EMERGENCY_AT.load(Ordering::Relaxed);
+    at != 0 && crate::host::coarse_ms().saturating_sub(at) < 5_000
+}
+
+/// mimalloc's free pages given back to Windows now (`mi_collect(true)`), in builds where it is
+/// the allocator; elsewhere nothing. The symbol is in the mimalloc library already linked.
+pub(crate) fn collect_allocator() {
+    #[cfg(all(windows, feature = "mimalloc", not(test)))]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: mimalloc's own entry point, safe from any thread at any time.
+        unsafe { mi_collect(true) };
     }
 }
 
@@ -85,6 +152,11 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return false;
+    }
+    // With the shared group full, new upload buffers (which are in it) wait; one-shot bakes
+    // still go.
+    if !bake && shared_level() >= 2 {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
@@ -179,8 +251,17 @@ pub(crate) fn refresh() {
     // The census of the PC memory shared with the card, every five seconds (`crate::census`).
     if let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) {
         crate::census::say(used, budget);
+        shared_look(used, budget, commit);
     }
-    let was = pressured();
+    // The commit left falling under the critical line asks once for the emergency release.
+    static CRITICAL: AtomicBool = AtomicBool::new(false);
+    let critical = commit < CRITICAL_COMMIT;
+    if critical && !CRITICAL.swap(true, Ordering::Relaxed) {
+        emergency(2);
+    } else if !critical {
+        CRITICAL.store(false, Ordering::Relaxed);
+    }
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
@@ -233,8 +314,115 @@ pub(crate) fn physical_free() -> u64 {
     memory_status().map_or(0, |s| s.ullAvailPhys)
 }
 
+/// Under memory pressure: the PC's memory or commit short ([`next_pressure`]), or the PC memory
+/// shared with the card at 80 % of its budget or more ([`shared_level`]).
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || shared_level() >= 1
+}
+
+/// How full the PC memory the card shares is: 0 room, 1 high (80 %), 2 full (92 %).
+pub(crate) fn shared_level() -> u8 {
+    SHARED_LEVEL.load(Ordering::Relaxed)
+}
+
+/// That group's use and budget at the last look, in bytes (0, 0 before the first).
+pub(crate) fn shared_seen() -> (u64, u64) {
+    (SHARED_SEEN[0].load(Ordering::Relaxed), SHARED_SEEN[1].load(Ordering::Relaxed))
+}
+
+/// The commit left to the PC now, in bytes (`None` if Windows does not say).
+pub(crate) fn commit_left() -> Option<u64> {
+    memory_status().map(|s| s.ullAvailPageFile)
+}
+
+/// The same as looked at in the last 32 ms (for a line drawn every frame).
+pub(crate) fn commit_left_lately() -> Option<u64> {
+    let commit = sample_commit(crate::host::coarse_ms());
+    (commit != u64::MAX).then_some(commit)
+}
+
+/// The shared group's level after `was`, with `used` of `budget` bytes in use: high from 80 %,
+/// full from 92 %; full is left under 88 % and high under 75 %, so that a use that hovers at a
+/// line does not go in and out every second. No budget: 0.
+///
+/// On a 16 GB PC the group's budget (some 7.1 GB, 44 % of the memory) is what runs out first
+/// (issue 26, `recherche-ram`): the layer's upload chunks, staging blocks and windows of title
+/// memory are in it, and the driver refuses the next one at 100 %, which ends the game. At
+/// "high" the releases of memory pressure run (spare chunks, empty pool blocks, idle windows
+/// after 2 s, the textures' look-ahead at 64 MB a frame); at "full" those of the commit run out
+/// too (no empty block kept, look-ahead at 16 MB, no new staging block) and one emergency
+/// release.
+fn next_shared_level(was: u8, used: u64, budget: u64) -> u8 {
+    if budget == 0 {
+        return 0;
+    }
+    let percent = u128::from(used) * 100 / u128::from(budget);
+    let (full, high) = match was {
+        2 => (88, 75),
+        1 => (92, 75),
+        _ => (92, 80),
+    };
+    if percent >= full {
+        2
+    } else if percent >= high {
+        1
+    } else {
+        0
+    }
+}
+
+/// The shared group's budget taken: DXGI's, or `VICTORY_SHARED_BUDGET_MB` when lower (a test
+/// aid that `fatality play` sets for a PC run as a smaller one, `FATALITY_RAM_PROFILE`).
+pub(crate) fn shared_budget(budget: u64) -> u64 {
+    static AID: OnceLock<Option<u64>> = OnceLock::new();
+    let aid = *AID.get_or_init(|| {
+        std::env::var("VICTORY_SHARED_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0)
+    });
+    aid.map_or(budget, |mb| budget.min(mb << 20))
+}
+
+/// Whether the shared group's level is watched (`VICTORY_SHARED_GOVERNOR=0`: not, as before).
+fn shared_governor_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_GOVERNOR").is_none_or(|v| v != "0"))
+}
+
+/// The look at the shared group, once a second ([`refresh`]).
+fn shared_look(used: u64, budget: u64, commit: u64) {
+    let budget = shared_budget(budget);
+    SHARED_SEEN[0].store(used, Ordering::Relaxed);
+    SHARED_SEEN[1].store(budget, Ordering::Relaxed);
+    if !shared_governor_on() {
+        return;
+    }
+    let was = SHARED_LEVEL.load(Ordering::Relaxed);
+    let level = next_shared_level(was, used, budget);
+    if level == was {
+        return;
+    }
+    SHARED_LEVEL.store(level, Ordering::Relaxed);
+    if level == 2 {
+        emergency(3);
+    }
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    let what = match level {
+        2 => "full (92 %): no empty block kept, the textures' look-ahead at 16 MB a frame, no new staging block, an emergency release",
+        1 if was == 2 => "high again (under 88 %): the releases of memory pressure stay",
+        1 => "high (80 %): the releases of memory pressure (spare chunks, empty blocks, idle windows after 2 s, look-ahead at 64 MB a frame)",
+        _ => "room again (under 75 %): as before",
+    };
+    tracing::warn!(
+        target: "victory_gpu::memory",
+        shared_in_use_mb = used >> 20,
+        shared_budget_mb = budget >> 20,
+        available_commit_mib = commit >> 20,
+        "the PC memory shared with the card: {} of {} MB, {what} (VICTORY_SHARED_GOVERNOR=0: not watched)",
+        used >> 20,
+        budget >> 20
+    );
 }
 
 /// The process's private bytes and the PC memory the card has in use for it (DXGI's
@@ -294,9 +482,14 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// The commit left under which it is critical.
+const CRITICAL_COMMIT: u64 = 1536 * MIB;
+
+/// Critical: the driver refused memory in the last half second, the commit left is under
+/// 1.5 GB, or the PC memory shared with the card is full ([`shared_level`] 2).
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < CRITICAL_COMMIT || shared_level() >= 2
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -790,6 +983,27 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn the_shared_group_goes_high_at_80_and_full_at_92_and_back_lower() {
+        // A 16 GB PC's budget: 7,111 MB.
+        let budget = 7_111 * MIB;
+        let at = |percent: u64| budget * percent / 100;
+        assert_eq!(next_shared_level(0, at(79), budget), 0);
+        assert_eq!(next_shared_level(0, at(80) + MIB, budget), 1);
+        assert_eq!(next_shared_level(0, at(92) + MIB, budget), 2);
+        assert_eq!(next_shared_level(0, budget * 2, budget), 2);
+        // High stays down to 75 %, goes full at 92.
+        assert_eq!(next_shared_level(1, at(76), budget), 1);
+        assert_eq!(next_shared_level(1, at(74), budget), 0);
+        assert_eq!(next_shared_level(1, at(92) + MIB, budget), 2);
+        // Full stays down to 88 %, then high, under 75 room.
+        assert_eq!(next_shared_level(2, at(89), budget), 2);
+        assert_eq!(next_shared_level(2, at(87), budget), 1);
+        assert_eq!(next_shared_level(2, at(70), budget), 0);
+        // No budget known: nothing.
+        assert_eq!(next_shared_level(2, 5 * GIB, 0), 0);
     }
 
     #[test]

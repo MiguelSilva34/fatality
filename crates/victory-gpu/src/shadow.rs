@@ -1507,6 +1507,11 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
+///
+/// A fresh buffer is asked for fallibly: refused (the commit run out), the
+/// pool's other buffers go back and mimalloc's free pages with them, the
+/// emergency release is asked for (`crate::residency::emergency`), and it is
+/// asked once more as before, which ends the game only if that is refused too.
 fn pooled(n: usize) -> Vec<u8> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
@@ -1516,12 +1521,33 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
-    v.clear();
-    v
+    if let Some(i) = fit {
+        let mut v = pool.swap_remove(i);
+        v.clear();
+        return v;
+    }
+    let mut v = Vec::new();
+    if v.try_reserve_exact(n).is_ok() {
+        return v;
+    }
+    let kept = std::mem::take(&mut *pool);
+    drop(pool);
+    drop(kept);
+    crate::residency::collect_allocator();
+    crate::residency::emergency(4);
+    SNAPSHOTS_REFUSED.fetch_add(1, Ordering::Relaxed);
+    Vec::with_capacity(n)
+}
+
+/// Snapshot buffers refused once since the start ([`pooled`]).
+pub(crate) static SNAPSHOTS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// The kept snapshot buffers all given back (the emergency release); their bytes.
+pub(crate) fn drop_snapshot_pool() -> u64 {
+    let kept = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    let bytes = kept.iter().map(|v| v.capacity() as u64).sum();
+    drop(kept);
+    bytes
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
