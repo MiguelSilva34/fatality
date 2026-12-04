@@ -222,6 +222,10 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
+    /// The Series X profile, also on a PC of 16 GB, which otherwise starts on Series S (see
+    /// `--ram-mb`).
+    #[arg(long, conflicts_with = "series_s")]
+    series_x: bool,
     /// With `--series-s`: a 2560x1440 picture in place of the console's
     /// 1920x1080 (for a 1440p monitor). The scene is the DLSS mode's share of
     /// it: performance is 1280x720, the console's own scene; without DLSS it
@@ -315,11 +319,17 @@ pub(crate) struct Play {
     /// starts with (under 9,000: an 8 GB card). Found out unless given; 0: not looked for.
     #[arg(long, value_name = "MB")]
     card_mb: Option<u64>,
-    /// The PC's memory in MB, for the settings a PC with little of it starts with together
-    /// with a card under 9 GB on the Series S profile (under 20,000: a PC of 16 GB). Found
-    /// out unless given; 0: not looked for.
+    /// The PC's memory in MB, for the memory profile a PC with little of it starts with
+    /// (under 20,000: a PC of 16 GB, the low profile; under 34,000: 24 or 32 GB, the middle
+    /// one; see the start's `memory profile` line). Found out unless given (or named by
+    /// `FATALITY_RAM_PROFILE`, in GB: 16, 32, ... or `off`); 0: not looked for, no profile.
     #[arg(long, value_name = "MB")]
     ram_mb: Option<u64>,
+    /// A launcher's own default for a switch, as often as needed: `--base VICTORY_X=1`. Over
+    /// this program's settings, under the automatic ones for the card and the PC's memory, the
+    /// F1 menu's, the options and `--set`.
+    #[arg(long = "base", value_name = "NAME=VALUE")]
+    base: Vec<String>,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
@@ -460,16 +470,133 @@ fn card_mb(o: &Play) -> Option<u64> {
 /// Series S profile, with the settings of [`small_pc`]: 16 GB PCs report 15,300 to 16,300.
 const SMALL_PC_MB: u64 = 20_000;
 
-/// The PC's memory in MB: `--ram-mb`, else what Windows says (`None`: not looked for).
+/// The PC's memory in MB: `--ram-mb`, else `FATALITY_RAM_PROFILE` (or `VICTORY_RAM_PROFILE`),
+/// else what Windows says (`None`: not looked for, or the profile turned off).
 fn ram_mb(o: &Play) -> Option<u64> {
     match o.ram_mb {
         Some(0) => None,
         Some(mb) => Some(mb),
-        #[cfg(windows)]
-        None => victory_hle::commit::installed_ram().map(|bytes| bytes >> 20),
-        #[cfg(not(windows))]
-        None => None,
+        None => match asked_ram_profile() {
+            Some(asked) => asked,
+            None => installed_ram_mb(),
+        },
     }
+}
+
+/// What Windows says the PC's memory is, in MB.
+fn installed_ram_mb() -> Option<u64> {
+    #[cfg(windows)]
+    return victory_hle::commit::installed_ram().map(|bytes| bytes >> 20);
+    #[cfg(not(windows))]
+    return None;
+}
+
+/// `FATALITY_RAM_PROFILE` (else `VICTORY_RAM_PROFILE`): `None` when not set (or `auto`);
+/// `Some(None)` for `off` (no profile); `Some(Some(mb))` for a PC of that many GB.
+fn asked_ram_profile() -> Option<Option<u64>> {
+    let value = ["FATALITY_RAM_PROFILE", "VICTORY_RAM_PROFILE"].iter().find_map(|k| std::env::var(k).ok())?;
+    parse_ram_profile(&value)
+}
+
+/// [`asked_ram_profile`] from the switch's value: a whole number of GB (16, 24, 32, 64 ...)
+/// stands for a PC of that much memory (as many GiB, which Windows reports a little under);
+/// `off`, `0` or `none`: no profile; `auto`, empty or anything else: this PC's own.
+fn parse_ram_profile(value: &str) -> Option<Option<u64>> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.trim_end_matches("gb").trim() {
+        "off" | "0" | "none" => Some(None),
+        v => v.parse::<u64>().ok().filter(|gb| (1..=4096).contains(gb)).map(|gb| Some(gb * 1024)),
+    }
+}
+
+/// A PC with less memory than this many MB gets the middle memory profile (24 and 32 GB PCs
+/// report 23,900 to 32,700).
+const MIDDLE_PC_MB: u64 = 34_000;
+/// A card with this many MB of its own or more takes the windows of title memory in its own
+/// memory on a PC of 16 GB ([`ram_profile`]): 12 GB cards report 12,000 to 12,288.
+const ROOMY_CARD_MB: u64 = 11_500;
+
+/// How much memory the PC has, for the settings it starts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RamTier {
+    /// Under [`SMALL_PC_MB`]: a PC of 16 GB (or less).
+    Low,
+    /// Under [`MIDDLE_PC_MB`]: 24 or 32 GB.
+    Middle,
+    /// More, or not known: nothing changes.
+    Big,
+}
+
+impl RamTier {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Middle => "middle",
+            Self::Big => "big",
+        }
+    }
+}
+
+/// The memory profile of a PC with `ram_mb` of memory and a card with `card_mb` of its own
+/// (`None`: not known): its tier, whether it starts on the Series S profile with frame
+/// generation off, and the switches it starts with. These go under the F1 menu's, the options,
+/// `--set` and `FATALITY_X`, which always win (see [`settings`]).
+///
+/// Why (a study of where the memory goes, 4 December 2026, from `docs/memory.md` and the
+/// issues): the process commits about 25 GB on Series S, 33 on Series X and 40 on Series X at
+/// 1440p with frame generation, and Windows gives the memory a card shares with the PC a
+/// budget of about 44 % of the PC's (7.1 GB on a 16 GB PC), which the windows over title
+/// memory fill (4.9 GB in 803 windows on a 16 GB PC, KyleS98/VIctory-Neo issue 26). Past it
+/// the driver refuses new buffers and the game ends after 2 to 3 minutes. So, on a PC of
+/// 16 GB:
+///
+/// - Series S, frame generation off: about 8 GB less commit than Series X (15 less than
+///   Series X 1440p with frame generation), and Series S runs faster;
+/// - 2 pipeline workers (a 32 GB PC with an RTX 3060 Ti passed the world's load only so):
+///   a lower peak while the driver compiles, a longer first load with a cold cache;
+/// - textures at most 2048 texels a side (their copies in the PC's memory are their size);
+/// - the lists' allocators renewed and idle texture slots let go (about -2 % fps measured);
+/// - a pool of 64 snapshots (512 MiB kept at most otherwise);
+/// - the display driver's shader cache files out of the process's memory, early on NVIDIA
+///   cards (VIctory-Neo's memory saver: working set's peak 41 -> 30 GB, 0-1 fps);
+/// - with a card of 12 GB or more, 4 GB of the windows in the card's own memory, written
+///   through Resizable BAR (without it the layer leaves them where they were): the shared
+///   memory is what ends such a PC. (With an 8 GB card, [`small_pc`]'s 2 GB.)
+///
+/// On 24 and 32 GB, 4 pipeline workers, the cache files out early and 256 snapshots. Above,
+/// nothing.
+fn ram_profile(ram_mb: Option<u64>, card_mb: Option<u64>) -> (RamTier, Vec<(&'static str, &'static str)>) {
+    let Some(ram) = ram_mb else { return (RamTier::Big, Vec::new()) };
+    if ram < SMALL_PC_MB {
+        let mut s = vec![
+            ("VICTORY_PIPELINE_WORKERS", "2"),
+            ("VICTORY_TEXTURE_MAX", "2048"),
+            ("VICTORY_ALLOCATOR_TRIM", "1"),
+            ("VICTORY_SLOT_EVICT", "1"),
+            ("VICTORY_SNAPSHOT_POOL", "64"),
+            ("VICTORY_CACHE_FILES", "1"),
+            ("VICTORY_MEMORY_SAVER", "1"),
+        ];
+        if card_mb.is_some_and(|mb| mb >= ROOMY_CARD_MB) {
+            s.push(("VICTORY_WINDOWS_BAR_MB", "4096"));
+        }
+        (RamTier::Low, s)
+    } else if ram < MIDDLE_PC_MB {
+        let s = vec![
+            ("VICTORY_PIPELINE_WORKERS", "4"),
+            ("VICTORY_CACHE_FILES", "1"),
+            ("VICTORY_MEMORY_SAVER", "1"),
+            ("VICTORY_SNAPSHOT_POOL", "256"),
+        ];
+        (RamTier::Middle, s)
+    } else {
+        (RamTier::Big, Vec::new())
+    }
+}
+
+/// This start's memory profile ([`ram_profile`]) from the options and the PC.
+fn ram_profile_of(o: &Play) -> (RamTier, Vec<(&'static str, &'static str)>) {
+    ram_profile(ram_mb(o), card_mb(o))
 }
 
 /// What a PC of 16 GB with a card under 9 GB starts with on the Series S profile, on top of
@@ -528,7 +655,9 @@ fn small_card(series_s: bool, framegen: bool) -> Vec<(&'static str, &'static str
 /// quality, the game's own 1280x720, is what is answered in its place.
 fn scene<'a>(o: &'a Play, menu: &'a [(String, String)]) -> (bool, &'a str, &'a str, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    // (A PC of 16 GB starts on Series S unless Series X was asked for: `ram_profile`.)
+    let auto_s = !o.series_x && ram_profile_of(o).0 == RamTier::Low;
+    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s || auto_s, |c| c == "series-s");
     let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's.
@@ -584,6 +713,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or(o.fps);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    // A launcher's own defaults (`--base`): over these, under everything below.
+    for (k, v) in o.base.iter().filter_map(|m| m.split_once('=')) {
+        s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
@@ -657,6 +790,20 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         for (k, v) in small_pc() {
             s.insert(k.to_owned(), v.to_owned());
         }
+    }
+    // The memory profile (`ram_profile`): a cap on textures stays the smaller of the two (a
+    // small card's 1024), and the small PC's 2 GB of windows with an 8 GB card stay.
+    for (k, v) in ram_profile_of(o).1 {
+        let smaller = |had: &str| match (had.parse::<u32>(), v.parse::<u32>()) {
+            (Ok(had), Ok(new)) if had > 0 => had.min(new).to_string(),
+            _ => v.to_owned(),
+        };
+        let value = match (k, s.get(k)) {
+            ("VICTORY_TEXTURE_MAX", Some(had)) => smaller(had),
+            ("VICTORY_WINDOWS_BAR_MB", Some(had)) => had.clone(),
+            _ => v.to_owned(),
+        };
+        s.insert(k.to_owned(), value);
     }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
@@ -1224,7 +1371,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let menu_file = home.join("victory-settings.txt");
+    // (A launcher that keeps the F1 menu's file elsewhere names it: `scripts\play-foxhound.ps1`
+    // keeps it in the repository's folder.)
+    let menu_file = std::env::var_os("VICTORY_MENU_FILE")
+        .filter(|f| !f.is_empty())
+        .map_or_else(|| home.join("victory-settings.txt"), PathBuf::from);
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
@@ -1234,6 +1385,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    // A PC of more memory run as one of less (`--ram-mb`, `FATALITY_RAM_PROFILE`): the layer's
+    // own rules that go by the PC's memory are told so too (a test; set by hand, they win).
+    let (ram, card) = (ram_mb(o), card_mb(o));
+    for (k, v) in stand_in(ram, installed_ram_mb()) {
+        s.entry(k.to_owned()).or_insert(v);
+    }
     // Fatality: the `FATALITY_X` switches (from the environment) win over the play settings,
     // the F1 menu's file and `--set`; an empty one unsets its `VICTORY_X`.
     for (k, v) in victory_core::fatality::overrides() {
@@ -1244,6 +1401,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert(k, v);
         }
     }
+    // The memory profile, said once: what it chose, why, and what an explicit choice kept.
+    let (tier, wanted) = ram_profile(ram, card);
+    let profile = profile_line(tier, ram, card, installed_ram_mb(), &wanted, &s, series_s);
+    println!("memory profile {profile}");
+    s.insert("VICTORY_MEMORY_PROFILE".to_owned(), tier.name().to_owned());
     if scene(o, &menu).3 {
         println!(
             "note           the Series S profile with the scene as large as the picture (DLSS's dlaa, --fsr native, \
@@ -1325,7 +1487,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside fatality.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
+    std::fs::write(
+        &log,
+        format!("# console={console} build=release switches: {}\n# memory profile {profile}\n{mods_line}", line.join(" ")),
+    )
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -1346,6 +1511,99 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     Ok(Ready { exe, series_s })
 }
 
+/// The layer's test aids for a PC of more memory run as one of `asked` MB (`real`: this PC's):
+/// `VICTORY_LIMITED_RAM=1` (the fixed settings of a PC of 32 GB or less) and
+/// `VICTORY_SHARED_BUDGET_MB` (the budget Windows would give the memory shared with the card,
+/// about 44 % of the PC's: 7,111 MB measured on a 16 GB PC), which the windows' choice and the
+/// shared memory's watch go by. Nothing on the PC's own memory, or a PC run as a larger one.
+fn stand_in(asked: Option<u64>, real: Option<u64>) -> Vec<(&'static str, String)> {
+    let (Some(asked), Some(real)) = (asked, real) else { return Vec::new() };
+    if asked + 2048 > real {
+        return Vec::new();
+    }
+    let mut s = Vec::new();
+    if asked < MIDDLE_PC_MB && real > 32 * 1024 {
+        s.push(("VICTORY_LIMITED_RAM", "1".to_owned()));
+    }
+    s.push(("VICTORY_SHARED_BUDGET_MB", (asked * 44 / 100).to_string()));
+    s
+}
+
+/// The start's `memory profile` line: the tier and why (the PC's memory, `real` if it is run
+/// as another), what the profile chose (`wanted`, and Series S with frame generation off on a
+/// PC of 16 GB), and which of those an explicit choice (F1, an option, `--set`, `FATALITY_X`)
+/// changed, as the settings `s` end.
+fn profile_line(
+    tier: RamTier,
+    ram: Option<u64>,
+    card: Option<u64>,
+    real: Option<u64>,
+    wanted: &[(&str, &str)],
+    s: &BTreeMap<String, String>,
+    series_s: bool,
+) -> String {
+    let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+    let mut why = match ram {
+        Some(mb) => format!("this PC has {} of memory", gb(mb)),
+        None => "the PC's memory was not looked for (FATALITY_RAM_PROFILE=off or --ram-mb 0)".to_owned(),
+    };
+    if let (Some(mb), Some(real)) = (ram, real)
+        && mb + 2048 <= real
+    {
+        why = format!("run as a PC of {} (FATALITY_RAM_PROFILE or --ram-mb; it has {})", gb(mb), gb(real));
+    }
+    if let Some(card) = card {
+        why.push_str(&format!(", the card {}", gb(card)));
+    }
+    let mut chose: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    if tier == RamTier::Low {
+        if series_s {
+            chose.push("Series S".to_owned());
+        } else {
+            kept.push("Series X".to_owned());
+        }
+        if framegen_on(s) {
+            kept.push("frame generation on".to_owned());
+        } else {
+            chose.push("frame generation off".to_owned());
+        }
+    }
+    for (k, v) in wanted {
+        let below = |now: &str| {
+            let (now, wanted) = (now.parse::<u32>().unwrap_or(0), v.parse::<u32>().unwrap_or(0));
+            now > 0 && now < wanted
+        };
+        match s.get(*k) {
+            Some(now) if now == v => chose.push(format!("{k}={v}")),
+            Some(now) if *k == "VICTORY_TEXTURE_MAX" && below(now) => chose.push(format!("{k}={now} (a small card's)")),
+            Some(now) => kept.push(format!("{k}={now}")),
+            None => kept.push(format!("{k} unset")),
+        }
+    }
+    let mut line = match tier {
+        RamTier::Low => format!("low (16 GB or less): {why}"),
+        RamTier::Middle => format!("middle (24 or 32 GB): {why}"),
+        RamTier::Big => format!("big (nothing changed): {why}"),
+    };
+    if !chose.is_empty() {
+        line.push_str(&format!(". Chosen: {}", chose.join(", ")));
+    }
+    if !kept.is_empty() {
+        line.push_str(&format!(". Kept as asked (F1, an option, --set or FATALITY_...): {}", kept.join(", ")));
+    }
+    if tier != RamTier::Big {
+        line.push_str(". FATALITY_RAM_PROFILE=off: none of it");
+    }
+    line
+}
+
+/// Whether the settings `s` turn frame generation on (DLSS's or AMD's, made ready and on).
+fn framegen_on(s: &BTreeMap<String, String>) -> bool {
+    ["VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN"].iter().any(|k| s.get(*k).is_some_and(|v| v != "0"))
+        && s.get("VICTORY_FRAMEGEN_X").is_some_and(|x| x != "0")
+}
+
 /// A PowerShell word holding `text` as it is.
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
@@ -1360,6 +1618,9 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     let mut args = vec!["play".to_owned(), quoted(&exe.to_string_lossy())];
     if o.series_s {
         args.push("--series-s".to_owned());
+    }
+    if o.series_x {
+        args.push("--series-x".to_owned());
     }
     if o.s_1440 {
         args.push("--s-1440".to_owned());
@@ -1399,6 +1660,9 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     if let Some(mb) = o.ram_mb {
         args.extend(["--ram-mb".to_owned(), mb.to_string()]);
     }
+    for base in &o.base {
+        args.extend(["--base".to_owned(), quoted(base)]);
+    }
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
@@ -1423,6 +1687,7 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
+            series_x: false,
             s_1440: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
@@ -1440,6 +1705,7 @@ mod tests {
             keep_memory: false,
             card_mb: Some(0),
             ram_mb: Some(0),
+            base: Vec::new(),
             more: Vec::new(),
             preload: false,
         }
@@ -1461,17 +1727,200 @@ mod tests {
         let (s, _) = settings(&o, &[], None);
         assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), None);
         assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT").as_deref(), Some("94"));
+        // (Fatality: a 12 GB card on a 16 GB PC gets 4 GB from the memory profile, and Series X
+        // has to be asked for there.)
         (o.ram_mb, o.card_mb) = (Some(15_500), Some(12_000));
+        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_WINDOWS_BAR_MB").as_deref(), Some("4096"));
+        (o.card_mb, o.series_s, o.series_x) = (Some(8_100), false, true);
         assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_WINDOWS_BAR_MB"), None);
-        (o.card_mb, o.series_s) = (Some(8_100), false);
-        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_WINDOWS_BAR_MB"), None);
-        (o.series_s, o.ram_mb) = (true, Some(0));
+        (o.series_s, o.series_x, o.ram_mb) = (true, false, Some(0));
         assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_WINDOWS_BAR_MB"), None);
         // `--set` still wins, and the option is kept over a restart.
         o.ram_mb = Some(15_500);
         o.more = vec!["VICTORY_WINDOWS_BAR_MB=0".to_owned()];
         assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_WINDOWS_BAR_MB").as_deref(), Some("0"));
         assert!(restart_args(&o, Path::new("x.exe")).contains("--ram-mb 15500"));
+    }
+
+    #[test]
+    fn the_memory_profile_goes_by_the_pcs_memory_and_card() {
+        let keys = |v: &[(&str, &str)]| v.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        // 16 GB PCs (15,300 to 16,300 MB) with no card known or an 8 GB one: the low profile,
+        // no windows in the card's memory from it.
+        for (ram, card) in [(15_700, None), (16_300, Some(8_100)), (7_900, Some(6_000))] {
+            let (tier, s) = ram_profile(Some(ram), card);
+            assert_eq!(tier, RamTier::Low, "{ram}");
+            assert_eq!(
+                keys(&s),
+                [
+                    "VICTORY_PIPELINE_WORKERS=2",
+                    "VICTORY_TEXTURE_MAX=2048",
+                    "VICTORY_ALLOCATOR_TRIM=1",
+                    "VICTORY_SLOT_EVICT=1",
+                    "VICTORY_SNAPSHOT_POOL=64",
+                    "VICTORY_CACHE_FILES=1",
+                    "VICTORY_MEMORY_SAVER=1",
+                ]
+            );
+        }
+        // With a 12 GB card or more: 4 GB of windows in its memory as well.
+        for card in [12_282, 16_376, 24_000] {
+            let (tier, s) = ram_profile(Some(15_700), Some(card));
+            assert_eq!(tier, RamTier::Low);
+            assert!(s.contains(&("VICTORY_WINDOWS_BAR_MB", "4096")), "{card}");
+        }
+        assert!(!ram_profile(Some(15_700), Some(10_240)).1.iter().any(|(k, _)| *k == "VICTORY_WINDOWS_BAR_MB"));
+        // 24 and 32 GB: the middle one.
+        for ram in [20_000, 24_400, 32_600, 33_999] {
+            let (tier, s) = ram_profile(Some(ram), Some(12_282));
+            assert_eq!(tier, RamTier::Middle, "{ram}");
+            assert_eq!(
+                keys(&s),
+                [
+                    "VICTORY_PIPELINE_WORKERS=4",
+                    "VICTORY_CACHE_FILES=1",
+                    "VICTORY_MEMORY_SAVER=1",
+                    "VICTORY_SNAPSHOT_POOL=256",
+                ]
+            );
+        }
+        // 48 GB and more, or not known: nothing.
+        for ram in [Some(34_000), Some(49_000), Some(65_400), None] {
+            assert_eq!(ram_profile(ram, Some(8_100)), (RamTier::Big, Vec::new()), "{ram:?}");
+        }
+    }
+
+    #[test]
+    fn the_ram_profile_switch_names_a_pc_in_gb_or_none() {
+        assert_eq!(parse_ram_profile("16"), Some(Some(16_384)));
+        assert_eq!(parse_ram_profile(" 32GB "), Some(Some(32_768)));
+        assert_eq!(parse_ram_profile("64"), Some(Some(65_536)));
+        for off in ["off", "OFF", "0", "none"] {
+            assert_eq!(parse_ram_profile(off), Some(None), "{off}");
+        }
+        for own in ["", "auto", "sixteen", "-1", "99999"] {
+            assert_eq!(parse_ram_profile(own), None, "{own}");
+        }
+        // 16 GiB is the low profile, 32 GiB the middle one.
+        assert_eq!(ram_profile(Some(16_384), None).0, RamTier::Low);
+        assert_eq!(ram_profile(Some(32_768), None).0, RamTier::Middle);
+    }
+
+    #[test]
+    fn a_pc_of_16_gb_starts_on_series_s_with_the_low_profile_and_explicit_choices_win() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let mut o = options();
+        o.ram_mb = Some(15_700);
+        let (s, series_s) = settings(&o, &[], None);
+        assert!(series_s);
+        assert_eq!(get(&s, "VICTORY_MENU_CONSOLE").as_deref(), Some("series-s"));
+        assert_eq!(get(&s, "VICTORY_NATIVE_1440P"), None);
+        assert_eq!(get(&s, "VICTORY_PIPELINE_WORKERS").as_deref(), Some("2"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_MAX").as_deref(), Some("2048"));
+        assert_eq!(get(&s, "VICTORY_SNAPSHOT_POOL").as_deref(), Some("64"));
+        assert_eq!(get(&s, "VICTORY_MEMORY_SAVER").as_deref(), Some("1"));
+        assert!(!framegen_on(&s));
+
+        // Series X asked for: by the option, or saved in the F1 menu.
+        o.series_x = true;
+        assert!(!settings(&o, &[], None).1);
+        o.series_x = false;
+        let menu = vec![("VICTORY_MENU_CONSOLE".to_owned(), "series-x".to_owned())];
+        let (s, series_s) = settings(&o, &menu, None);
+        assert!(!series_s);
+        // The rest of the profile stays with it.
+        assert_eq!(get(&s, "VICTORY_PIPELINE_WORKERS").as_deref(), Some("2"));
+
+        // Frame generation asked for stays on (DLSS's files found).
+        o.framegen = Some(2);
+        let (s, _) = settings(&o, &[], Some(Path::new("sl")));
+        assert!(framegen_on(&s));
+        o.framegen = None;
+
+        // A switch from the F1 menu, `--texture-max`, `--set` win; a launcher's `--base` does not.
+        let menu = vec![("VICTORY_SNAPSHOT_POOL".to_owned(), "1024".to_owned())];
+        o.texture_max = 4096;
+        o.more = vec!["VICTORY_PIPELINE_WORKERS=6".to_owned()];
+        o.base = vec!["VICTORY_PIPELINE_WORKERS=12".to_owned(), "VICTORY_CACHE_FILES=0".to_owned()];
+        let (s, _) = settings(&o, &menu, None);
+        assert_eq!(get(&s, "VICTORY_SNAPSHOT_POOL").as_deref(), Some("1024"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_MAX").as_deref(), Some("4096"));
+        assert_eq!(get(&s, "VICTORY_PIPELINE_WORKERS").as_deref(), Some("6"));
+        assert_eq!(get(&s, "VICTORY_CACHE_FILES").as_deref(), Some("1"));
+        let restart = restart_args(&o, Path::new("x.exe"));
+        assert!(restart.contains("--base 'VICTORY_PIPELINE_WORKERS=12'"), "{restart}");
+        o.series_x = true;
+        assert!(restart_args(&o, Path::new("x.exe")).contains("--series-x"));
+    }
+
+    #[test]
+    fn a_small_card_keeps_its_smaller_texture_cap_and_windows_under_the_low_profile() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let mut o = options();
+        (o.ram_mb, o.card_mb) = (Some(15_700), Some(8_100));
+        let (s, series_s) = settings(&o, &[], None);
+        assert!(series_s);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_MAX").as_deref(), Some("1024"));
+        // The 16 GB PC's rule with an 8 GB card on Series S (VIctory-Neo 3df6bc9a).
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB").as_deref(), Some("2048"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT").as_deref(), Some("80"));
+        // A 12 GB card: 4 GB of windows, textures at 2048.
+        o.card_mb = Some(12_282);
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB").as_deref(), Some("4096"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_MAX").as_deref(), Some("2048"));
+    }
+
+    #[test]
+    fn a_big_pc_starts_as_before_and_a_middle_one_on_its_own_console() {
+        let mut o = options();
+        let (before, before_s) = settings(&o, &[], None);
+        for ram in [65_400, 49_000] {
+            o.ram_mb = Some(ram);
+            assert_eq!(settings(&o, &[], None), (before.clone(), before_s), "{ram}");
+        }
+        // A launcher's default stays there.
+        o.base = vec!["VICTORY_PIPELINE_WORKERS=12".to_owned()];
+        assert_eq!(settings(&o, &[], None).0.get("VICTORY_PIPELINE_WORKERS").map(String::as_str), Some("12"));
+        // 32 GB: Series X stays (the option's default), 4 workers over the launcher's 12.
+        o.ram_mb = Some(32_600);
+        let (s, series_s) = settings(&o, &[], None);
+        assert!(!series_s);
+        assert_eq!(s.get("VICTORY_PIPELINE_WORKERS").map(String::as_str), Some("4"));
+        assert_eq!(s.get("VICTORY_TEXTURE_MAX"), None);
+    }
+
+    #[test]
+    fn a_pc_run_as_a_smaller_one_tells_the_layer_and_says_so() {
+        // 64 GB run as 16: the fixed settings of 32 GB or less, a 16 GB PC's shared budget.
+        assert_eq!(
+            stand_in(Some(16_384), Some(65_400)),
+            vec![("VICTORY_LIMITED_RAM", "1".to_owned()), ("VICTORY_SHARED_BUDGET_MB", "7208".to_owned())]
+        );
+        // 64 run as 32: the same, with a 32 GB PC's budget; run as 48, the budget only.
+        assert_eq!(
+            stand_in(Some(32_768), Some(65_400)),
+            vec![("VICTORY_LIMITED_RAM", "1".to_owned()), ("VICTORY_SHARED_BUDGET_MB", "14417".to_owned())]
+        );
+        assert_eq!(stand_in(Some(49_152), Some(65_400)), vec![("VICTORY_SHARED_BUDGET_MB", "21626".to_owned())]);
+        // Its own memory, run as a larger one, or not known: nothing.
+        assert!(stand_in(Some(15_700), Some(15_700)).is_empty());
+        assert!(stand_in(Some(65_536), Some(15_700)).is_empty());
+        assert!(stand_in(None, Some(65_400)).is_empty());
+
+        let (tier, wanted) = ram_profile(Some(16_384), Some(16_376));
+        let mut o = options();
+        (o.ram_mb, o.card_mb) = (Some(16_384), Some(16_376));
+        let (mut s, series_s) = settings(&o, &[], None);
+        s.insert("VICTORY_PIPELINE_WORKERS".to_owned(), "8".to_owned());
+        let line = profile_line(tier, Some(16_384), Some(16_376), Some(65_400), &wanted, &s, series_s);
+        assert!(line.starts_with("low (16 GB or less): run as a PC of 16.0 GB"), "{line}");
+        assert!(line.contains("Chosen: Series S, frame generation off, VICTORY_TEXTURE_MAX=2048"), "{line}");
+        assert!(line.contains("VICTORY_WINDOWS_BAR_MB=4096"), "{line}");
+        assert!(line.contains("Kept as asked (F1, an option, --set or FATALITY_...): VICTORY_PIPELINE_WORKERS=8"), "{line}");
+        assert!(line.ends_with("FATALITY_RAM_PROFILE=off: none of it"), "{line}");
+        let big = profile_line(RamTier::Big, Some(65_400), None, Some(65_400), &[], &s, false);
+        assert_eq!(big, "big (nothing changed): this PC has 63.9 GB of memory");
     }
 
     #[test]
