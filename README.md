@@ -16,6 +16,59 @@ from your own copy of the game.</p>
 > affiliated with or endorsed by Rockstar Games, Take-Two Interactive, NVIDIA or AMD. See
 > [docs/asset-policy.md](docs/asset-policy.md).
 
+## Quick start
+
+About 15 minutes, most of it downloads and the first build. Run everything in **PowerShell**.
+French: [LISEZMOI.md](LISEZMOI.md).
+
+**1. Have the game.** You need your own copy of GTA VI for Xbox Series, version 1.0.2.1: the
+folder that contains `game_scarlett_master.exe`. Fatality does not provide it.
+
+**2. Install the tools** (once). Rust, Git and the C++ build tools:
+
+```powershell
+winget install --id Rustlang.Rustup -e
+winget install --id Git.Git -e
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Close and reopen PowerShell afterwards. (Without winget: [rustup.rs](https://rustup.rs),
+[git-scm.com](https://git-scm.com) and the Visual Studio Build Tools with
+"Desktop development with C++".)
+
+**3. Download and build Fatality.** The right Rust version is picked automatically.
+
+```powershell
+git clone https://github.com/MiguelSilva34/fatality.git
+cd fatality
+cargo build --release --locked -p victory
+```
+
+This makes `target\release\fatality.exe` (the first build takes a few minutes).
+
+**4. Play.** Replace the path with your own game folder:
+
+```powershell
+target\release\fatality.exe play "D:\Games\GTA6\game_scarlett_master.exe" --series-s
+```
+
+Free roam (no intro, no mission), in the same PowerShell window:
+
+```powershell
+$env:FATALITY_FREEROAM = "1"
+target\release\fatality.exe play "D:\Games\GTA6\game_scarlett_master.exe" --series-s
+```
+
+**5. First launch.** It is slow because the game's shaders are translated for your GPU.
+In game press **F1** → **PRELOAD SHADERS** once; later launches reuse the cache. **F1** opens
+the settings, **F3** the statistics. Settings, logs and saves live in `%LOCALAPPDATA%\Fatality`.
+
+**Update later:** in the `fatality` folder, run `git pull` and then the same `cargo build` line.
+
+> **Trouble?** An antivirus may quarantine a freshly built `.exe`: if `fatality.exe` disappears
+> or Windows says "Access denied", check the quarantine. `cargo` not found: reopen PowerShell
+> after step 2. More options are under [Run](#run).
+
 ## Gallery
 
 <p align="center">
