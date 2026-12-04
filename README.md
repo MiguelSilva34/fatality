@@ -174,13 +174,42 @@ Almost all the long hitches (frames over 100 ms) are gone.
 - Some textures arrive late (orange walls or flat faces for a few seconds).
 - Frame rate can dip when the camera turns quickly in dense areas.
 - Steering in cars feels weak (under investigation).
+- **PCs with 16 GB of RAM** can still run out of memory in long sessions or in dense areas:
+  the game then closes, or Windows says it is low on memory. Fatality starts such a PC with the
+  low-memory profile (below) and frees memory early when it runs short, which makes this much
+  rarer but not impossible. Close other programs (browsers, launchers) before playing, keep the
+  Windows page file on automatic, and if it still happens, send the F3 panel's `RAM`, `COMMIT
+  LEFT` and `SHARED` numbers with your report.
 
 ## Requirements
 
 - Windows 10 or 11, 64-bit.
 - A Direct3D 12 GPU with mesh shaders and shader model 6.6 (NVIDIA RTX 20 series or newer, AMD
   RX 6000 or newer), up-to-date drivers. Tested on an RTX 5080.
-- 32 GB of RAM recommended, and an SSD.
+- 32 GB of RAM recommended, and an SSD. **16 GB works** with the low-memory profile below:
+  expect Series S, no frame generation and textures capped at 2048, with fewer crashes than
+  before but not none (see [Known issues](#known-issues)).
+
+### Memory profile
+
+`fatality play` picks settings from your RAM and your graphics card, and the first lines of the
+log (and of the console window) say which: `memory profile low (16 GB or less) ...`.
+
+| Your PC | What changes |
+|---|---|
+| 16 GB of RAM or less | **Low profile:** Series S, frame generation off, 2 shader workers, textures capped at 2048, smaller caches (`ALLOCATOR_TRIM`, `SLOT_EVICT`, `SNAPSHOT_POOL=64`, `CACHE_FILES`, `MEMORY_SAVER`). With a 12 GB card or more, up to 4 GB of game memory is kept on the card instead of in RAM (needs Resizable BAR). |
+| 24 or 32 GB | **Middle profile:** 4 shader workers, `CACHE_FILES`, `MEMORY_SAVER`, `SNAPSHOT_POOL=256`. Series X and frame generation stay as you choose. |
+| 48 GB or more | Nothing changes. |
+
+Anything you set yourself wins: the F1 menu, an option such as `--series-x` or
+`--framegen`, `--set VICTORY_X=...` or `FATALITY_X`. `FATALITY_RAM_PROFILE=off` turns the
+profile off; `FATALITY_RAM_PROFILE=16` (or 32) runs a bigger PC as one of that size, for tests.
+
+While playing, Fatality watches the memory Windows shares between RAM and the card (about 44 %
+of your RAM: some 7 GB on 16 GB). From 80 % of it, it frees spare buffers sooner; from 92 %, it
+also slows texture streaming and makes an emergency release. **F3** shows `RAM ... COMMIT LEFT`
+and `SHARED used/budget` (`HIGH` or `FULL` when it is tight); with the low profile the FPS line
+shows `SHARED` and `COMMIT` too.
 - Your copy of Grand Theft Auto VI for Xbox Series, version 1.0.2.1.
 - To build: [Rust](https://rustup.rs) (1.98.1, picked by `rust-toolchain.toml`) and the Visual
   Studio Build Tools ("Desktop development with C++").
@@ -204,6 +233,8 @@ Nothing is written to the game folder.
 | Option | Effect |
 |---|---|
 | `--series-s` | Series S profile (faster) instead of Series X. |
+| `--series-x` | Series X profile, also on a 16 GB PC (which otherwise starts on Series S). |
+| `FATALITY_RAM_PROFILE=off` / `16` / `32` | No memory profile / run as a PC of that many GB (see [Memory profile](#memory-profile)). |
 | `FATALITY_FREEROAM=1` | Free roam: no intro, no mission, on foot in the city (see [docs/fatality.md](docs/fatality.md)). |
 | `FATALITY_MOD_MENU=1` | The F2 mod menu for single player (off by default; see [Christmas update](#christmas-update-mod-menu)). |
 | `FATALITY_FPS_LINE=0` | Hides the FPS line in the top-left corner. |
