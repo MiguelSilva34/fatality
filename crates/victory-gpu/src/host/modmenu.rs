@@ -1,239 +1,60 @@
-//! The F2 trainer menu (`FATALITY_MOD_MENU=1`): a dark panel on the left of the picture with a
-//! header, the page's name and a page counter, a list with a selection bar and a status line.
-//! F2 (or the pad's View + D-pad Right) shows and hides it; Up/Down or the D-pad pick a line,
-//! Left/Right change a value, Enter or A runs the line, Backspace, Esc or B goes back a page
-//! (closes it on the first page). While it is shown the title gets neither keyboard nor pad
-//! (`crate::modmenu_api::MOD_MENU_OPEN`, read by the input module).
+//! The F2 trainer menu (`FATALITY_MOD_MENU=1`), version 2: a see-through panel on the left of
+//! the picture ("FATALITY" header, breadcrumbs, a list with a gliding selection bar, switches,
+//! sliders, badges, a hint line and the keys), notices sliding in at the top right, and an
+//! optional info widget (FPS, position, speed).
+//!
+//! Keys: F2 (or the pad's View + D-pad Right) shows and hides it; Up/Down or the D-pad pick a
+//! line (PgUp/PgDn or LB/RB ten at a time, Home/End), Left/Right change a value, Enter or A runs
+//! the line, Backspace, Esc or B goes back a page (closes it on the first page), F or Y marks a
+//! favourite, Tab or X searches every page (type letters), a numeric keypad key 1-9 ties the
+//! line to that key, which then runs it with the menu closed. While it is shown the title gets
+//! neither keyboard nor pad (`crate::modmenu_api::MOD_MENU_OPEN`, read by the input module).
+//!
+//! Everything moves by the clock (`anim.rs`), so the slides take the same time at 16 or 60
+//! frames a second. The picture is made on the CPU (`paint.rs`, letters from Windows in
+//! `text.rs`) and only when something changed or moves; it is laid over the game's picture
+//! with real transparency by a small blending pass (`gpu.rs`). Closed, the menu costs nothing.
 //!
 //! What the pages hold and do is the model's (`crate::modmenu_api::Model`, set by the layer
-//! above); this file only draws and reads input. Drawn as the settings menu is: a picture made
-//! on the CPU, copied onto the swap chain's buffer.
+//! above); this file only draws and reads input.
 
-use std::sync::atomic::Ordering;
+mod anim;
+mod canvas;
+mod gpu;
+mod paint;
+mod text;
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F2, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::glyph;
-use super::{Host, HostList, transition};
-use crate::modmenu_api::{MOD_MENU_OPEN, MODEL, Row};
+use self::anim::{Ease, Tween, first_shown};
+use self::paint::{List, Painter, Scene};
+use super::{Host, HostList};
+use crate::modmenu_api::{CLEAN, INFO, INFO_ON, Kind, MOD_MENU_OPEN, MODEL, Tone};
 
-/// The panel in unscaled pixels.
-const W: u32 = 252;
-const HEAD: u32 = 24;
-const BAND: u32 = 13;
-const ROW: u32 = 13;
-const SHOWN: usize = 12;
-const H: u32 = HEAD + BAND + ROW * SHOWN as u32 + 2 + BAND + BAND;
-const UPLOADS: usize = 3;
-/// Letters per row of text at size 1 (6 pixels each, 8 pixels of margin both sides).
-pub(crate) const TEXT_COLUMNS: usize = ((W - 16) / 6) as usize;
+/// How long things move.
+const OPEN: Duration = Duration::from_millis(170);
+const CLOSE: Duration = Duration::from_millis(130);
+const GLIDE: Duration = Duration::from_millis(120);
+const SCROLL: Duration = Duration::from_millis(150);
+const SLIDE: Duration = Duration::from_millis(160);
+const KNOB: Duration = Duration::from_millis(140);
+const TOAST_IN: Duration = Duration::from_millis(180);
+const TOAST_OUT: Duration = Duration::from_millis(160);
+const TOAST_LIFE: Duration = Duration::from_millis(2600);
 
-type Rgb = (u8, u8, u8);
-const BG: Rgb = (13, 15, 21);
-const BG_ALT: Rgb = (18, 21, 29);
-const HEADER: Rgb = (172, 28, 58);
-const HEADER_DARK: Rgb = (120, 18, 40);
-const BAND_BG: Rgb = (28, 32, 44);
-const BAND_TEXT: Rgb = (168, 176, 196);
-const TEXT: Rgb = (222, 226, 234);
-const DIM: Rgb = (92, 98, 112);
-const VALUE: Rgb = (126, 196, 255);
-const ON: Rgb = (96, 214, 128);
-const BAR: Rgb = (232, 234, 240);
-const BAR_TEXT: Rgb = (16, 18, 26);
-const NOTE: Rgb = (255, 198, 92);
-const WHITE: Rgb = (255, 255, 255);
-
-/// A pixel of `format` for an sRGB colour.
-fn pixel(format: DXGI_FORMAT, (r, g, b): Rgb) -> Option<Vec<u8>> {
-    Some(match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM => vec![r, g, b, 0xff],
-        DXGI_FORMAT_B8G8R8A8_UNORM => vec![b, g, r, 0xff],
-        DXGI_FORMAT_R10G10B10A2_UNORM => {
-            let c = |v: u8| u32::from(v) * 1023 / 255;
-            (c(r) | c(g) << 10 | c(b) << 20 | 3 << 30).to_le_bytes().to_vec()
-        }
-        DXGI_FORMAT_R16G16B16A16_FLOAT => {
-            // Linear values for a float swap chain.
-            let lin = |v: u8| {
-                let s = f32::from(v) / 255.0;
-                if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-            };
-            [lin(r), lin(g), lin(b), 1.0].iter().flat_map(|&x| half(x).to_le_bytes()).collect()
-        }
-        _ => return None,
-    })
-}
-
-/// An f32 in [0, 1] as a half float.
-fn half(x: f32) -> u16 {
-    if x <= 0.0 {
-        return 0;
-    }
-    let bits = x.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    if exp <= 0 {
-        return 0;
-    }
-    let mant = (bits >> 13) & 0x3ff;
-    ((exp as u32) << 10 | mant) as u16
-}
-
-/// The picture being made, in unscaled pixels of palette colours.
-struct Canvas {
-    px: Vec<Rgb>,
-}
-
-impl Canvas {
-    fn new() -> Canvas {
-        Canvas { px: vec![BG; (W * H) as usize] }
-    }
-    fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, c: Rgb) {
-        for yy in y..(y + h).min(H) {
-            for xx in x..(x + w).min(W) {
-                self.px[(yy * W + xx) as usize] = c;
-            }
-        }
-    }
-    /// Text at (x, y), `size` pixels per dot.
-    fn text(&mut self, x: u32, y: u32, s: &str, c: Rgb, size: u32) {
-        let mut cx = x;
-        for ch in s.bytes() {
-            let g = glyph(ch.to_ascii_uppercase());
-            for (row, bits) in g.iter().enumerate() {
-                for col in 0..5u32 {
-                    if (bits >> (4 - col)) & 1 != 0 {
-                        self.fill(cx + col * size, y + row as u32 * size, size, size, c);
-                    }
-                }
-            }
-            cx += 6 * size;
-            if cx >= W {
-                break;
-            }
-        }
-    }
-    fn text_right(&mut self, right: u32, y: u32, s: &str, c: Rgb) {
-        let w = s.len() as u32 * 6;
-        self.text(right.saturating_sub(w), y, s, c, 1);
-    }
-}
-
-/// What is drawn: the page's name, the rows, the one picked, the note.
-#[derive(Clone, PartialEq, Default)]
-struct View {
-    page: String,
-    rows: Vec<Row>,
-    at: usize,
-    note: String,
-}
-
-fn fit(s: &str, n: usize) -> String {
-    s.chars()
-        .map(|c| c.to_ascii_uppercase())
-        .map(|c| if c.is_ascii() && (glyph(c as u8) != glyph(b'#') || c == '#') { c } else { ' ' })
-        .take(n)
-        .collect()
-}
-
-fn paint(v: &View) -> Canvas {
-    let mut c = Canvas::new();
-    // Header: a band with a darker foot, the name large.
-    c.fill(0, 0, W, HEAD, HEADER);
-    c.fill(0, HEAD - 3, W, 3, HEADER_DARK);
-    c.text(8, 4, "FATALITY", WHITE, 2);
-    c.text_right(W - 8, 9, "TRAINER", (255, 214, 222));
-    // The page and the counter.
-    let y = HEAD;
-    c.fill(0, y, W, BAND, BAND_BG);
-    let total = v.rows.len().max(1);
-    let counter = format!("{}/{}", (v.at + 1).min(total), total);
-    c.text(8, y + 3, &fit(&v.page, TEXT_COLUMNS - counter.len() - 1), BAND_TEXT, 1);
-    c.text_right(W - 8, y + 3, &counter, BAND_TEXT);
-    // The rows, scrolled so the one picked is shown.
-    let first = v.at.saturating_sub(SHOWN / 2).min(v.rows.len().saturating_sub(SHOWN));
-    let top = HEAD + BAND + 1;
-    for (k, row) in v.rows.iter().enumerate().skip(first).take(SHOWN) {
-        let ry = top + (k - first) as u32 * ROW;
-        let picked = k == v.at;
-        if picked {
-            c.fill(0, ry, W, ROW, BAR);
-            c.fill(0, ry, 3, ROW, HEADER);
-        } else if (k - first) % 2 == 1 {
-            c.fill(0, ry, W, ROW, BG_ALT);
-        }
-        let value = fit(&row.value, 12);
-        let room = TEXT_COLUMNS - if value.is_empty() { 0 } else { value.len() + 1 };
-        let label = fit(&row.label, room);
-        let colour = if picked { BAR_TEXT } else if row.disabled { DIM } else { TEXT };
-        c.text(8, ry + 3, &label, colour, 1);
-        let vc = if row.disabled {
-            DIM
-        } else if picked {
-            if value == "ON" { (20, 140, 60) } else { HEADER }
-        } else if value == "ON" {
-            ON
-        } else if value == "OFF" {
-            DIM
-        } else {
-            VALUE
-        };
-        c.text_right(W - 8, ry + 3, &value, vc);
-    }
-    // A scroll mark when there is more than is shown.
-    if v.rows.len() > SHOWN {
-        let span = ROW * SHOWN as u32;
-        let h = (span * SHOWN as u32 / v.rows.len() as u32).max(6);
-        let y0 = top + (span - h) * first as u32 / (v.rows.len() - SHOWN) as u32;
-        c.fill(W - 3, top, 2, span, BG_ALT);
-        c.fill(W - 3, y0, 2, h, DIM);
-    }
-    // The note, then the keys.
-    let ny = top + ROW * SHOWN as u32 + 1;
-    c.fill(0, ny, W, BAND, BAND_BG);
-    c.text(8, ny + 3, &fit(&v.note, TEXT_COLUMNS), NOTE, 1);
-    let ky = ny + BAND;
-    c.fill(0, ky, W, BAND, HEADER_DARK);
-    c.text(8, ky + 3, "ENTREE/A OK  RETOUR/B ARRIERE  F2 FERME", (255, 214, 222), 1);
-    c
-}
-
-/// The bytes of `canvas` at `scale`, rows `pitch` apart.
-fn bytes(canvas: &Canvas, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Option<Vec<u8>> {
-    let mut lut: Vec<(Rgb, Vec<u8>)> = Vec::new();
-    let mut get = |c: Rgb| -> Option<Vec<u8>> {
-        if let Some((_, b)) = lut.iter().find(|(k, _)| *k == c) {
-            return Some(b.clone());
-        }
-        let b = pixel(format, c)?;
-        lut.push((c, b.clone()));
-        Some(b)
-    };
-    let bpp = pixel(format, BG)?.len();
-    let mut out = vec![0u8; pitch * (H * scale) as usize];
-    for y in 0..H {
-        let top = pitch * (y * scale) as usize;
-        for x in 0..W {
-            let p = get(canvas.px[(y * W + x) as usize])?;
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bpp;
-                out[at..at + bpp].copy_from_slice(&p);
-            }
-        }
-        for i in 1..scale as usize {
-            out.copy_within(top..top + pitch, top + i * pitch);
-        }
-    }
-    Some(out)
-}
+/// Letters are read for the model (its page takes typed text).
+static TYPING: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------------------------
 // Input: the keyboard (with the focus) and the pads, read on a thread of their own.
@@ -246,7 +67,19 @@ enum Key {
     Left,
     Right,
     Enter,
+    /// Backspace or B: erases a letter of a search, else goes back.
     Back,
+    /// Esc: goes back.
+    Esc,
+    PgUp,
+    PgDn,
+    Home,
+    End,
+    Fav,
+    Tab,
+    /// A numeric keypad key, 1..=9.
+    Num(u8),
+    Char(char),
 }
 
 fn pressed() -> &'static Mutex<Vec<Key>> {
@@ -257,44 +90,52 @@ fn pressed() -> &'static Mutex<Vec<Key>> {
     })
 }
 
-/// `FATALITY_MOD_MENU_KEYS=<seconds>:<key>,...` (keys F2 Up Down Left Right Enter Back): keys
-/// pressed at those times after the menu starts, with or without the focus (for test runs).
-fn scripted() -> Vec<(Duration, Key)> {
-    crate::modmenu_api::flag("MOD_MENU_KEYS")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|e| {
-            let (t, k) = e.split_once(':')?;
-            let key = match k.trim() {
-                "F2" => Key::Toggle,
-                "Up" => Key::Up,
-                "Down" => Key::Down,
-                "Left" => Key::Left,
-                "Right" => Key::Right,
-                "Enter" => Key::Enter,
-                "Back" | "Esc" => Key::Back,
-                _ => return None,
-            };
-            Some((Duration::try_from_secs_f64(t.trim().parse().ok()?).ok()?, key))
-        })
-        .collect()
-}
-
-fn key_named(k: &str) -> Option<Key> {
-    Some(match k.trim() {
+/// The keys a name stands for (the REPL's `menu` line, `FATALITY_MOD_MENU_KEYS`).
+fn keys_named(k: &str) -> Vec<Key> {
+    let k = k.trim();
+    if let Some(text) = k.strip_prefix("Text:") {
+        return text.chars().map(|c| Key::Char(if c == '_' { ' ' } else { c.to_ascii_lowercase() })).collect();
+    }
+    if let Some(n) = k.strip_prefix("Num").and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=9).contains(n)) {
+        return vec![Key::Num(n)];
+    }
+    let key = match k {
         "F2" => Key::Toggle,
         "Up" => Key::Up,
         "Down" => Key::Down,
         "Left" => Key::Left,
         "Right" => Key::Right,
         "Enter" => Key::Enter,
-        "Back" | "Esc" => Key::Back,
-        _ => return None,
-    })
+        "Back" => Key::Back,
+        "Esc" => Key::Esc,
+        "PgUp" => Key::PgUp,
+        "PgDn" => Key::PgDn,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "Fav" => Key::Fav,
+        "Tab" => Key::Tab,
+        _ => return Vec::new(),
+    };
+    vec![key]
+}
+
+/// `FATALITY_MOD_MENU_KEYS=<seconds>:<key>,...` (keys as [`keys_named`]): keys pressed at those
+/// times after the menu starts, with or without the focus (for test runs).
+fn scripted() -> Vec<(Duration, Key)> {
+    crate::modmenu_api::flag("MOD_MENU_KEYS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|e| {
+            let (t, k) = e.split_once(':')?;
+            let at = Duration::try_from_secs_f64(t.trim().parse().ok()?).ok()?;
+            Some(keys_named(k).into_iter().map(move |key| (at, key)))
+        })
+        .flatten()
+        .collect()
 }
 
 fn read_keys() {
-    const KEYS: [(u16, Key); 8] = [
+    const KEYS: [(u16, Key); 14] = [
         (VK_F2, Key::Toggle),
         (VK_UP, Key::Up),
         (VK_DOWN, Key::Down),
@@ -302,17 +143,37 @@ fn read_keys() {
         (VK_RIGHT, Key::Right),
         (VK_RETURN, Key::Enter),
         (VK_BACK, Key::Back),
-        (VK_ESCAPE, Key::Back),
+        (VK_ESCAPE, Key::Esc),
+        (VK_PRIOR, Key::PgUp),
+        (VK_NEXT, Key::PgDn),
+        (VK_HOME, Key::Home),
+        (VK_END, Key::End),
+        (VK_TAB, Key::Tab),
+        (b'F' as u16, Key::Fav),
     ];
-    // Pad buttons: D-pad up, down, left, right, A, B; View + D-pad right toggles.
-    const PAD: [(u16, Key); 6] = [(0x0001, Key::Up), (0x0002, Key::Down), (0x0004, Key::Left), (0x0008, Key::Right), (0x1000, Key::Enter), (0x2000, Key::Back)];
+    // Pad buttons: D-pad, A, B, Y, X, LB, RB; View + D-pad right toggles.
+    const PAD: [(u16, Key); 10] = [
+        (0x0001, Key::Up),
+        (0x0002, Key::Down),
+        (0x0004, Key::Left),
+        (0x0008, Key::Right),
+        (0x1000, Key::Enter),
+        (0x2000, Key::Back),
+        (0x8000, Key::Fav),
+        (0x4000, Key::Tab),
+        (0x0100, Key::PgUp),
+        (0x0200, Key::PgDn),
+    ];
     let start = Instant::now();
     let mut script = scripted();
     script.sort_by_key(|(t, _)| *t);
     let mut was = [false; KEYS.len()];
     let mut held_since: [Option<Instant>; KEYS.len()] = [None; KEYS.len()];
+    // Letters, digits and space for a search; the numeric keypad's 1-9.
+    let mut letters_was = [false; 256];
     let mut pad_was = 0u16;
     let mut pad_since: Option<(u16, Instant)> = None;
+    let repeats = |k: Key| matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::PgUp | Key::PgDn | Key::Back);
     loop {
         std::thread::sleep(Duration::from_millis(10));
         let mut out = Vec::new();
@@ -323,13 +184,17 @@ fn read_keys() {
         // SAFETY: plain queries; room for the answer.
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
         let ours = process == std::process::id();
+        let open = MOD_MENU_OPEN.load(Ordering::Relaxed);
+        let typing = open && TYPING.load(Ordering::Relaxed);
         for (i, &(vk, key)) in KEYS.iter().enumerate() {
+            // F is a letter while typing.
+            let skip = typing && key == Key::Fav;
             // SAFETY: a plain query.
-            let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            let down = ours && !skip && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
             if down && !was[i] {
                 out.push(key);
                 held_since[i] = Some(Instant::now());
-            } else if down && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
+            } else if down && repeats(key) {
                 // Held: repeats after 0.35 s, every 70 ms.
                 if let Some(t) = held_since[i]
                     && t.elapsed() > Duration::from_millis(350)
@@ -339,6 +204,25 @@ fn read_keys() {
                 }
             }
             was[i] = down;
+        }
+        let mut edge = |vk: u16| -> bool {
+            // SAFETY: a plain query.
+            let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            let new = down && !letters_was[vk as usize];
+            letters_was[vk as usize] = down;
+            new
+        };
+        for n in 1..=9u8 {
+            if edge(0x60 + u16::from(n)) {
+                out.push(Key::Num(n));
+            }
+        }
+        if typing {
+            for vk in (u16::from(b'A')..=u16::from(b'Z')).chain(u16::from(b'0')..=u16::from(b'9')).chain([VK_SPACE]) {
+                if edge(vk) {
+                    out.push(Key::Char((vk as u8 as char).to_ascii_lowercase()));
+                }
+            }
         }
         // The first pad XInput has.
         let mut buttons = 0u16;
@@ -353,7 +237,7 @@ fn read_keys() {
         let new = buttons & !pad_was;
         if new & 0x0008 != 0 && buttons & 0x0020 != 0 {
             out.push(Key::Toggle);
-        } else if MOD_MENU_OPEN.load(Ordering::Relaxed) {
+        } else if open {
             for &(b, key) in &PAD {
                 if new & b != 0 {
                     out.push(key);
@@ -363,7 +247,7 @@ fn read_keys() {
             if let Some((b, t)) = pad_since {
                 if buttons & b == 0 {
                     pad_since = None;
-                } else if b & 0x000f != 0 && t.elapsed() > Duration::from_millis(350) {
+                } else if b & 0x030f != 0 && t.elapsed() > Duration::from_millis(350) {
                     if let Some(&(_, key)) = PAD.iter().find(|(x, _)| *x == b) {
                         out.push(key);
                     }
@@ -380,63 +264,88 @@ fn read_keys() {
 
 // ---------------------------------------------------------------------------------------------
 
-struct Buffers {
-    format: DXGI_FORMAT,
-    scale: u32,
-    pitch: u32,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
-    card: ID3D12Resource,
-    turn: usize,
-    fresh: bool,
-    used: bool,
+/// A notice on its way: its slot in the sheet, when it came.
+struct Toast {
+    text: String,
+    tone: Tone,
+    slot: usize,
+    born: Instant,
+    painted: bool,
 }
 
-// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
-unsafe impl Send for Buffers {}
-
-impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let bpp = pixel(format, BG)?.len() as u32;
-        let pitch = (W * scale * bpp).next_multiple_of(256);
-        let bytes = u64::from(pitch) * u64::from(H * scale);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut card: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
-                .ok()?;
+impl Toast {
+    fn gone(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.born) > TOAST_IN + TOAST_LIFE + TOAST_OUT
+    }
+    /// How far it is in (0..=1) at `now`.
+    fn shown(&self, now: Instant) -> f32 {
+        let age = now.saturating_duration_since(self.born);
+        if age < TOAST_IN {
+            anim::ease_out(age.as_secs_f32() / TOAST_IN.as_secs_f32())
+        } else if age < TOAST_IN + TOAST_LIFE {
+            1.0
+        } else {
+            1.0 - anim::ease_in((age - TOAST_IN - TOAST_LIFE).as_secs_f32() / TOAST_OUT.as_secs_f32())
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
     }
+}
 
-    fn write(&mut self, view: &View) {
-        let Some(picture) = bytes(&paint(view), self.scale, self.format, self.pitch as usize) else { return };
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
-        self.fresh = true;
-    }
+/// Everything a panel repaint depends on, rounded: a repaint only when it differs.
+#[derive(Clone, PartialEq, Default)]
+struct Painted {
+    path: Vec<String>,
+    list: List,
+    bar: i32,
+    scroll: i32,
+    slide: i32,
+    knobs: Vec<i32>,
+    note: String,
+    theme: usize,
+}
+
+/// The frames shown each second.
+#[derive(Default)]
+struct Fps {
+    count: u32,
+    since: Option<Instant>,
+    value: f32,
+}
+
+#[derive(Default)]
+struct Cost {
+    n: u32,
+    total: Duration,
+    max: Duration,
+    since: Option<Instant>,
 }
 
 /// The trainer menu of a presenter.
 pub(super) struct ModMenu {
-    at: usize,
-    shown: Option<View>,
-    buffers: Option<Buffers>,
-    failed: bool,
     on: bool,
+    at: usize,
+    /// The model's page as last read: path, list, note.
+    path: Vec<String>,
+    list: List,
+    note: String,
+    first: usize,
+    open: Tween,
+    bar: Tween,
+    scroll: Tween,
+    /// A page sliding out: its list, scroll, which way, when it started.
+    slide: Option<(List, f32, i32, Instant)>,
+    knobs: Vec<(String, Tween)>,
+    painter: Option<Painter>,
+    gpu: Option<gpu::Gpu>,
+    failed: bool,
+    painted: Option<Painted>,
+    header_at: Option<Instant>,
+    toasts: Vec<Toast>,
+    waiting: VecDeque<(String, Tone)>,
+    widget: String,
+    widget_painted: Option<String>,
+    widget_at: Option<Instant>,
+    fps: Fps,
+    cost: Cost,
 }
 
 impl ModMenu {
@@ -444,40 +353,83 @@ impl ModMenu {
         let on = crate::modmenu_api::wanted();
         if on {
             let _ = pressed();
+            crate::modmenu_api::load_drawing_settings();
             if crate::modmenu_api::flag("MOD_MENU_OPEN").as_deref() == Some("1") {
                 MOD_MENU_OPEN.store(true, Ordering::Relaxed);
             }
         }
-        ModMenu { at: 0, shown: None, buffers: None, failed: false, on }
+        let now = Instant::now();
+        ModMenu {
+            on,
+            at: 0,
+            path: Vec::new(),
+            list: List::default(),
+            note: String::new(),
+            first: 0,
+            open: Tween::still(0.0, now),
+            bar: Tween::still(0.0, now),
+            scroll: Tween::still(0.0, now),
+            slide: None,
+            knobs: Vec::new(),
+            painter: None,
+            gpu: None,
+            failed: false,
+            painted: None,
+            header_at: None,
+            toasts: Vec::new(),
+            waiting: VecDeque::new(),
+            widget: String::new(),
+            widget_painted: None,
+            widget_at: None,
+            fps: Fps::default(),
+            cost: Cost::default(),
+        }
     }
 
-    /// A frame was presented: the keys pressed since the last one.
+    /// A frame was presented: the keys pressed since the last one, the page as it is now.
     pub(super) fn frame(&mut self) {
         if !self.on {
             return;
         }
+        let now = Instant::now();
+        self.count_frame(now);
         let mut keys = std::mem::take(&mut *pressed().lock().unwrap_or_else(|e| e.into_inner()));
-        keys.extend(std::mem::take(&mut *crate::modmenu_api::INJECTED.lock().unwrap_or_else(|e| e.into_inner())).iter().filter_map(|k| key_named(k)));
-        let mut model = MODEL.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(model) = model.as_mut() else { return };
+        keys.extend(std::mem::take(&mut *crate::modmenu_api::INJECTED.lock().unwrap_or_else(|e| e.into_inner())).iter().flat_map(|k| keys_named(k)));
+        let mut guard = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(model) = guard.as_mut() else { return };
         model.frame();
         for key in keys {
             let open = MOD_MENU_OPEN.load(Ordering::Relaxed);
-            if key == Key::Toggle {
-                MOD_MENU_OPEN.store(!open, Ordering::Relaxed);
-                // The F1 menu and this one are not shown together.
-                if !open {
-                    crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+            match key {
+                Key::Toggle => {
+                    // In clean recording, F2 ends it and shows the menu.
+                    let show = !open || CLEAN.swap(false, Ordering::Relaxed);
+                    MOD_MENU_OPEN.store(show, Ordering::Relaxed);
+                    tracing::info!(open = show, "mod menu: shown or hidden");
+                    // The F1 menu and this one are not shown together.
+                    if show {
+                        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+                    }
+                    continue;
                 }
-                continue;
+                Key::Num(n) if !open => {
+                    model.hotkey(n);
+                    continue;
+                }
+                _ => {}
             }
             if !open {
                 continue;
             }
             let n = model.rows().len().max(1);
+            let typing = model.query().is_some();
             match key {
                 Key::Up => self.at = (self.at + n - 1) % n,
                 Key::Down => self.at = (self.at + 1) % n,
+                Key::PgUp => self.at = self.at.saturating_sub(10),
+                Key::PgDn => self.at = (self.at + 10).min(n - 1),
+                Key::Home => self.at = 0,
+                Key::End => self.at = n - 1,
                 Key::Left => model.adjust(self.at, -1),
                 Key::Right => model.adjust(self.at, 1),
                 Key::Enter => {
@@ -485,12 +437,17 @@ impl ModMenu {
                         model.activate(self.at);
                     }
                 }
-                Key::Back => {
+                Key::Back if typing && model.erase() => {}
+                Key::Back | Key::Esc => {
                     if !model.back() {
                         MOD_MENU_OPEN.store(false, Ordering::Relaxed);
                     }
                 }
-                Key::Toggle => {}
+                Key::Char(c) if typing => model.type_char(c),
+                Key::Fav => model.favourite(self.at),
+                Key::Tab => model.search(),
+                Key::Num(k) => model.bind(self.at, k),
+                Key::Char(_) | Key::Toggle => {}
             }
             if let Some(at) = model.take_cursor() {
                 self.at = at;
@@ -499,69 +456,240 @@ impl ModMenu {
         if let Some(at) = model.take_cursor() {
             self.at = at;
         }
-        let rows = model.rows();
-        self.at = self.at.min(rows.len().saturating_sub(1));
-        let view = View { page: model.page(), rows, at: self.at, note: model.note() };
-        if self.shown.as_ref() != Some(&view) {
-            self.shown = Some(view);
-            if let Some(b) = &mut self.buffers {
-                b.fresh = false;
-                b.write(self.shown.as_ref().unwrap());
+        let open = MOD_MENU_OPEN.load(Ordering::Relaxed);
+        if open {
+            let rows = model.rows();
+            self.at = self.at.min(rows.len().saturating_sub(1));
+            let path = model.path();
+            TYPING.store(model.query().is_some(), Ordering::Relaxed);
+            self.note = model.note();
+            self.follow(path, List { rows, at: self.at }, now);
+        } else {
+            TYPING.store(false, Ordering::Relaxed);
+        }
+        drop(guard);
+        let shown = self.open.target() > 0.5;
+        if open != shown {
+            if open {
+                self.open.go(1.0, OPEN, Ease::Out, now);
+            } else {
+                self.open.go(0.0, CLOSE, Ease::In, now);
             }
+        }
+        self.notices(now);
+    }
+
+    fn count_frame(&mut self, now: Instant) {
+        let since = *self.fps.since.get_or_insert(now);
+        self.fps.count += 1;
+        let dt = now.saturating_duration_since(since);
+        if dt >= Duration::from_millis(500) {
+            self.fps.value = self.fps.count as f32 / dt.as_secs_f32();
+            self.fps.count = 0;
+            self.fps.since = Some(now);
         }
     }
 
-    /// Records the copy of the panel onto `back` (in the copy-destination state).
-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
-        if !self.on || self.failed || !MOD_MENU_OPEN.load(Ordering::Relaxed) {
+    /// The animations that follow the model's page: the bar, the scroll, a page sliding, the
+    /// switches.
+    fn follow(&mut self, path: Vec<String>, list: List, now: Instant) {
+        let n = list.rows.len();
+        if path != self.path {
+            // Another page: it slides in (from the right going deeper, from the left back).
+            let dir = if path.len() >= self.path.len() { 1 } else { -1 };
+            if !self.path.is_empty() && self.open.at(now) > 0.5 {
+                self.slide = Some((std::mem::take(&mut self.list), self.scroll.at(now), dir, now));
+            }
+            self.first = first_shown(list.at, n, paint::SHOWN, 0);
+            self.bar.set(list.at as f32, now);
+            self.scroll.set(self.first as f32, now);
+            self.knobs.clear();
+            self.path = path;
+            self.list = list;
             return;
         }
-        let Some(view) = self.shown.clone() else { return };
-        let scale = (height / 540).max(1);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
-            if let Some(b) = &mut self.buffers {
-                b.write(&view);
+        if list.at != self.list.at {
+            self.bar.go(list.at as f32, GLIDE, Ease::Out, now);
+        }
+        let first = first_shown(list.at, n, paint::SHOWN, self.first);
+        if first != self.first {
+            self.first = first;
+            self.scroll.go(first as f32, SCROLL, Ease::Out, now);
+        }
+        // A switch that changed slides its knob.
+        for (k, row) in list.rows.iter().enumerate() {
+            if let (Kind::Toggle(on), Some(old)) = (row.shown_kind(), self.list.rows.get(k))
+                && old.label == row.label
+                && old.shown_kind() == Kind::Toggle(!on)
+            {
+                let mut tw = Tween::still(if on { 0.0 } else { 1.0 }, now);
+                tw.go(if on { 1.0 } else { 0.0 }, KNOB, Ease::InOut, now);
+                self.knobs.retain(|(l, _)| *l != row.label);
+                self.knobs.push((row.label.clone(), tw));
             }
         }
-        let Some(buffers) = &mut self.buffers else { return };
-        let (w, h) = ((W * scale).min(width), (H * scale).min(height));
-        let x = (24 * scale).min(width - w);
-        let y = (40 * scale).min(height - h);
-        let list = &list.list;
-        // SAFETY: an open list and live resources; the panel lies within both.
-        unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if std::mem::replace(&mut buffers.used, true) {
-                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            }
-            if !buffers.used {
-                return;
-            }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: W * scale, Height: H * scale, Depth: 1, RowPitch: buffers.pitch },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-            list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
+        self.knobs.retain(|(_, tw)| tw.moving(now));
+        if self.slide.as_ref().is_some_and(|s| now.saturating_duration_since(s.3) >= SLIDE) {
+            self.slide = None;
+        }
+        self.list = list;
+    }
+
+    /// New notices into free slots; old ones out.
+    fn notices(&mut self, now: Instant) {
+        self.waiting.extend(crate::modmenu_api::take_toasts());
+        while self.waiting.len() > 8 {
+            self.waiting.pop_front();
+        }
+        self.toasts.retain(|t| !t.gone(now));
+        while self.toasts.len() < paint::TOASTS
+            && let Some((text, tone)) = self.waiting.pop_front()
+        {
+            let slot = (0..paint::TOASTS).find(|s| self.toasts.iter().all(|t| t.slot != *s)).unwrap_or(0);
+            self.toasts.push(Toast { text, tone, slot, born: now, painted: false });
+        }
+        if INFO_ON.load(Ordering::Relaxed) && self.widget_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500)) {
+            self.widget_at = Some(now);
+            let game = INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.widget = if game.is_empty() { format!("{:.0} FPS", self.fps.value) } else { format!("{:.0} FPS  ·  {game}", self.fps.value) };
         }
     }
+
+    /// Records the menu's parts onto `back` (in the copy-destination state).
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        if !self.on || self.failed || CLEAN.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        let open = self.open.at(now);
+        let widget = INFO_ON.load(Ordering::Relaxed);
+        if open <= 0.001 && self.toasts.is_empty() && !widget {
+            return;
+        }
+        let t0 = Instant::now();
+        let scale = (height / 540).max(1) as i32;
+        if self.painter.as_ref().is_none_or(|p| p.lay.rs != scale) {
+            let p = Painter::new(scale, crate::modmenu_api::theme());
+            let blend = crate::modmenu_api::flag("MOD_MENU_BLEND").as_deref() != Some("0");
+            std::mem::forget(self.gpu.take());
+            self.gpu = gpu::Gpu::new(host, p.lay.sheet, blend);
+            self.failed = self.gpu.is_none();
+            tracing::info!(scale, system_letters = p.fonts.system, blending = self.gpu.as_ref().is_some_and(|g| g.blends()), "mod menu: drawing made");
+            self.painter = Some(p);
+            self.painted = None;
+            self.widget_painted = None;
+            for t in &mut self.toasts {
+                t.painted = false;
+            }
+        }
+        let (Some(painter), Some(gpu)) = (self.painter.as_mut(), self.gpu.as_mut()) else { return };
+        let theme = crate::modmenu_api::theme();
+        if theme != painter.theme {
+            painter.set_theme(theme);
+            self.painted = None;
+            self.widget_painted = None;
+            for t in &mut self.toasts {
+                t.painted = false;
+            }
+        }
+        let lay = painter.lay;
+        let mut painted_any = false;
+        // The panel.
+        if open > 0.001 {
+            let slide_t = self.slide.as_ref().map(|s| anim::ease_out(now.saturating_duration_since(s.3).as_secs_f32() / SLIDE.as_secs_f32()));
+            let lw = lay.list().w as f32;
+            let knobs: Vec<i32> = self.knobs.iter().map(|(_, tw)| (tw.at(now) * 100.0) as i32).collect();
+            let key = Painted {
+                path: self.path.clone(),
+                list: self.list.clone(),
+                bar: (self.bar.at(now) * 100.0).round() as i32,
+                scroll: (self.scroll.at(now) * 100.0).round() as i32,
+                slide: slide_t.map_or(1000, |t| (t * 1000.0) as i32),
+                knobs,
+                note: self.note.clone(),
+                theme,
+            };
+            if self.painted.as_ref() != Some(&key) {
+                let hint = self.list.rows.get(self.list.at).map(|r| r.hint.as_str()).unwrap_or("");
+                let knob = |k: usize, on: bool| {
+                    let label = self.list.rows.get(k).map(|r| r.label.as_str()).unwrap_or("");
+                    self.knobs.iter().find(|(l, _)| l == label).map_or(if on { 1.0 } else { 0.0 }, |(_, tw)| tw.at(now))
+                };
+                let (dx, out) = match (&self.slide, slide_t) {
+                    (Some((old, scroll, dir, _)), Some(t)) if t < 1.0 => ((*dir as f32 * lw * (1.0 - t)) as i32, Some((old, *scroll, (-(*dir) as f32 * lw * t) as i32))),
+                    _ => (0, None),
+                };
+                let scene = Scene { path: &self.path, list: &self.list, bar: self.bar.at(now), scroll: self.scroll.at(now), dx, out, knob: &knob, hint, note: &self.note };
+                painter.panel(&scene, now);
+                gpu.touch(lay.panel.y, lay.panel.bottom());
+                self.painted = Some(key);
+                self.header_at = Some(now);
+                painted_any = true;
+            } else if painter_has_lights(painter) && self.header_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(33)) {
+                painter.header_anim(now, true);
+                let h = lay.header();
+                gpu.touch(h.y, h.bottom());
+                self.header_at = Some(now);
+                painted_any = true;
+            }
+        }
+        // The notices and the widget.
+        for t in self.toasts.iter_mut().filter(|t| !t.painted) {
+            painter.toast(t.slot, &t.text, t.tone);
+            let r = lay.toasts[t.slot];
+            gpu.touch(r.y, r.bottom());
+            t.painted = true;
+            painted_any = true;
+        }
+        if widget && self.widget_painted.as_deref() != Some(self.widget.as_str()) {
+            painter.widget(&self.widget);
+            gpu.touch(lay.widget.y, lay.widget.bottom());
+            self.widget_painted = Some(self.widget.clone());
+            painted_any = true;
+        }
+        // Where the parts go.
+        let s = scale;
+        let mut parts = Vec::with_capacity(5);
+        if open > 0.001 {
+            let slide = ((1.0 - open) * -18.0 * s as f32) as i32;
+            parts.push(gpu::Part { src: lay.panel, x: 24 * s - lay.p(paint::M) + slide, y: 40 * s - lay.p(paint::M), w: lay.panel.w, h: lay.panel.h, opacity: open });
+        }
+        let mut sorted: Vec<&Toast> = self.toasts.iter().collect();
+        sorted.sort_by_key(|t| t.born);
+        for (k, t) in sorted.iter().enumerate() {
+            let shown = t.shown(now);
+            let r = lay.toasts[t.slot];
+            let x = width as i32 - r.w - 14 * s + ((1.0 - shown) * (r.w + 20 * s) as f32) as i32;
+            parts.push(gpu::Part { src: r, x, y: 34 * s + k as i32 * (r.h + 2 * s), w: r.w, h: r.h, opacity: shown });
+        }
+        if widget {
+            let r = lay.widget;
+            parts.push(gpu::Part { src: r, x: width as i32 - r.w - 14 * s, y: 10 * s, w: r.w, h: r.h, opacity: 1.0 });
+        }
+        if let (Some(painter), Some(gpu)) = (self.painter.as_ref(), self.gpu.as_mut()) {
+            gpu.record(host, &list.list, back, (width, height), format, &painter.sheet, &parts);
+        }
+        if painted_any {
+            self.account(t0.elapsed(), now);
+        }
+    }
+
+    /// The drawing's cost, in the log every 10 s while it repaints.
+    fn account(&mut self, took: Duration, now: Instant) {
+        let c = &mut self.cost;
+        c.n += 1;
+        c.total += took;
+        c.max = c.max.max(took);
+        let since = *c.since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= Duration::from_secs(10) {
+            tracing::info!(repaints = c.n, mean_us = (c.total / c.n.max(1)).as_micros() as u64, max_us = c.max.as_micros() as u64, "mod menu: drawing cost (repaint + upload)");
+            *c = Cost { since: Some(now), ..Cost::default() };
+        }
+    }
+}
+
+fn painter_has_lights(p: &Painter) -> bool {
+    paint::theme(p.theme).lights.is_some()
 }
 
 #[cfg(test)]
@@ -569,21 +697,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_panel_paints_and_every_footer_letter_exists() {
-        let v = View {
-            page: "MENU PRINCIPAL".into(),
-            rows: (0..20).map(|i| Row::new(format!("LIGNE {i}"), if i % 2 == 0 { "ON" } else { ">" })).collect(),
-            at: 15,
-            note: "PRET".into(),
-        };
-        let c = paint(&v);
-        assert_eq!(c.px.len(), (W * H) as usize);
-        for s in ["ENTREE/A OK  RETOUR/B ARRIERE  F2 FERME", "FATALITY", "TRAINER"] {
-            assert!(s.len() <= TEXT_COLUMNS);
-            assert!(s.bytes().all(|b| glyph(b) != glyph(b'#')), "{s}");
-        }
-        let b = bytes(&c, 2, DXGI_FORMAT_R8G8B8A8_UNORM, (W * 2 * 4).next_multiple_of(256) as usize).unwrap();
-        assert!(!b.is_empty());
-        assert_eq!(half(1.0), 0x3c00);
+    fn key_names_from_the_repl() {
+        assert_eq!(keys_named("F2"), vec![Key::Toggle]);
+        assert_eq!(keys_named(" Down "), vec![Key::Down]);
+        assert_eq!(keys_named("Num3"), vec![Key::Num(3)]);
+        assert_eq!(keys_named("Num0"), Vec::<Key>::new());
+        assert_eq!(keys_named("Text:Ad_m"), vec![Key::Char('a'), Key::Char('d'), Key::Char(' '), Key::Char('m')]);
+        assert_eq!(keys_named("Nope"), Vec::<Key>::new());
+        assert_eq!(keys_named("Esc"), vec![Key::Esc]);
+    }
+
+    #[test]
+    fn a_notice_slides_in_stays_and_leaves() {
+        let born = Instant::now();
+        let t = Toast { text: "x".into(), tone: Tone::Ok, slot: 0, born, painted: false };
+        assert_eq!(t.shown(born), 0.0);
+        assert_eq!(t.shown(born + TOAST_IN + Duration::from_millis(5)), 1.0);
+        assert!(t.shown(born + TOAST_IN + TOAST_LIFE + TOAST_OUT / 2) < 1.0);
+        assert!(!t.gone(born + TOAST_IN + TOAST_LIFE));
+        assert!(t.gone(born + TOAST_IN + TOAST_LIFE + TOAST_OUT + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn following_a_page_glides_the_bar_and_slides_pages() {
+        let mut m = ModMenu::new();
+        let now = Instant::now();
+        m.open.set(1.0, now);
+        let rows: Vec<_> = (0..30).map(|i| crate::modmenu_api::Row::new(format!("L{i}"), if i == 3 { "OFF" } else { "" })).collect();
+        m.follow(vec!["Accueil".into()], List { rows: rows.clone(), at: 0 }, now);
+        assert!(m.slide.is_none(), "the first page does not slide");
+        m.follow(vec!["Accueil".into()], List { rows: rows.clone(), at: 20 }, now);
+        assert!(m.bar.moving(now + Duration::from_millis(50)));
+        assert_eq!(m.bar.at(now + GLIDE), 20.0);
+        assert!(m.first > 0 && m.scroll.target() == m.first as f32);
+        let mut flipped = rows.clone();
+        flipped[3].value = "ON".into();
+        m.follow(vec!["Accueil".into()], List { rows: flipped, at: 20 }, now);
+        assert_eq!(m.knobs.len(), 1, "the switch's knob moves");
+        m.follow(vec!["Accueil".into(), "Joueur".into()], List { rows, at: 0 }, now);
+        assert!(m.slide.as_ref().is_some_and(|s| s.2 == 1), "deeper: slides from the right");
+        assert_eq!(m.bar.at(now), 0.0);
+        assert!(m.knobs.is_empty());
     }
 }

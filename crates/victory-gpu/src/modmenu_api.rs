@@ -1,13 +1,51 @@
 //! What the F2 trainer menu (`host/modmenu.rs`, `FATALITY_MOD_MENU=1`) shows and does: the
 //! pages come from a model the layer above sets (`victory-hle`'s trainer, which calls the
 //! title's script natives); this crate draws them and reads the keys and the pad.
+//!
+//! Besides the model: short notices ("toasts") any thread can post, a few switches shared by the
+//! drawing and the trainer (clean recording, the info widget and its line), the menu's saved
+//! settings (`modmenu.ini`) and the text matching the menu's search uses.
 
-use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// The menu is shown: the title gets neither keyboard nor pad meanwhile (read by the input
 /// module).
 pub static MOD_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// What a line is, for how it is drawn and what Left / Right do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    /// Told by the value: `ON` / `OFF` a switch, `>` a sub-page, anything else a value.
+    #[default]
+    Auto,
+    /// Runs something.
+    Action,
+    /// Opens a page.
+    Link,
+    /// A switch, drawn as a pill whose knob slides.
+    Toggle(bool),
+    /// A value among several (‹ value ›), stepped with Left / Right.
+    Choice,
+    /// A value on a track (`at` in 0..=1), stepped with Left / Right.
+    Slider(f32),
+    /// The text typed for a search (the value), with a caret.
+    Input,
+}
+
+/// A small mark on the right of a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Badge {
+    #[default]
+    None,
+    /// New in this version.
+    New,
+    /// Not done yet (its natives are not known): the line is greyed out.
+    Soon,
+    /// Works, but not checked everywhere yet.
+    Exp,
+}
 
 /// One line of a page.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -17,14 +55,46 @@ pub struct Row {
     pub value: String,
     /// Greyed out and not run (an action that does not work yet).
     pub disabled: bool,
+    pub kind: Kind,
+    pub badge: Badge,
+    /// A sentence under the list while the line is picked.
+    pub hint: String,
+    /// Marked as a favourite (a star).
+    pub fav: bool,
 }
 
 impl Row {
     pub fn new(label: impl Into<String>, value: impl Into<String>) -> Row {
-        Row { label: label.into(), value: value.into(), disabled: false }
+        Row { label: label.into(), value: value.into(), ..Row::default() }
     }
+    /// A line that does nothing yet.
     pub fn off(label: impl Into<String>, value: impl Into<String>) -> Row {
-        Row { label: label.into(), value: value.into(), disabled: true }
+        Row { label: label.into(), value: value.into(), disabled: true, badge: Badge::Soon, ..Row::default() }
+    }
+    pub fn kind(mut self, kind: Kind) -> Row {
+        self.kind = kind;
+        self
+    }
+    pub fn badge(mut self, badge: Badge) -> Row {
+        self.badge = badge;
+        self
+    }
+    pub fn hint(mut self, hint: impl Into<String>) -> Row {
+        self.hint = hint.into();
+        self
+    }
+    /// The kind, `Auto` told by the value.
+    pub fn shown_kind(&self) -> Kind {
+        match self.kind {
+            Kind::Auto => match self.value.as_str() {
+                "ON" => Kind::Toggle(true),
+                "OFF" => Kind::Toggle(false),
+                ">" => Kind::Link,
+                "" => Kind::Action,
+                _ => Kind::Choice,
+            },
+            k => k,
+        }
     }
 }
 
@@ -32,6 +102,10 @@ impl Row {
 pub trait Model: Send {
     /// The page's name, shown under the header.
     fn page(&self) -> String;
+    /// The pages from the first one to this one (the breadcrumbs).
+    fn path(&self) -> Vec<String> {
+        vec![self.page()]
+    }
     fn rows(&self) -> Vec<Row>;
     /// Enter / A on row `i`.
     fn activate(&mut self, i: usize);
@@ -47,6 +121,25 @@ pub trait Model: Send {
     }
     /// Called while the menu is open and also closed, about every frame.
     fn frame(&mut self) {}
+    /// The page takes typed text (a search): what was typed so far.
+    fn query(&self) -> Option<String> {
+        None
+    }
+    /// A letter typed while [`Model::query`] is `Some`.
+    fn type_char(&mut self, _c: char) {}
+    /// Backspace while [`Model::query`] is `Some`: `false` when there was nothing to erase.
+    fn erase(&mut self) -> bool {
+        false
+    }
+    /// F / Y on row `i`: a favourite, or not.
+    fn favourite(&mut self, _i: usize) {}
+    /// Tab: the search over every page.
+    fn search(&mut self) {}
+    /// A numeric keypad key (1..=9) pressed on row `i` with the menu open: that key runs the
+    /// row from now on.
+    fn bind(&mut self, _i: usize, _key: u8) {}
+    /// A numeric keypad key (1..=9) pressed with the menu closed.
+    fn hotkey(&mut self, _key: u8) {}
 }
 
 pub static MODEL: Mutex<Option<Box<dyn Model>>> = Mutex::new(None);
@@ -70,5 +163,327 @@ pub fn flag(name: &str) -> Option<String> {
 }
 
 /// Keys for the menu from elsewhere (the research REPL, tests): `F2`, `Up`, `Down`, `Left`,
-/// `Right`, `Enter`, `Back`.
+/// `Right`, `Enter`, `Back`, `Esc`, `PgUp`, `PgDn`, `Home`, `End`, `Fav`, `Tab`, `Num<1-9>`
+/// (a hotkey: bound when the menu is open, run when closed), `Text:<letters>` (typed; `_` is a
+/// space).
 pub static INJECTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+// ---------------------------------------------------------------------------------------------
+// Notices.
+
+/// A notice's colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// Done.
+    Ok,
+    /// Said for information.
+    Info,
+    /// Done in part, or waiting.
+    Warn,
+    /// Refused.
+    Err,
+}
+
+static TOASTS: Mutex<Vec<(String, Tone)>> = Mutex::new(Vec::new());
+
+/// A short notice slid in at the top right of the picture for a few seconds (any thread).
+pub fn toast(text: impl Into<String>, tone: Tone) {
+    if !wanted() && !cfg!(test) {
+        return;
+    }
+    let mut t = TOASTS.lock().unwrap_or_else(|e| e.into_inner());
+    if t.len() < 16 {
+        t.push((text.into(), tone));
+    }
+}
+
+/// The notices posted since the last call (the drawing).
+pub fn take_toasts() -> Vec<(String, Tone)> {
+    std::mem::take(&mut *TOASTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared switches.
+
+/// Clean recording: nothing of ours is drawn (menu, notices, widget, the stats line).
+pub static CLEAN: AtomicBool = AtomicBool::new(false);
+/// The info widget (position, speed, FPS) is drawn at the top right.
+pub static INFO_ON: AtomicBool = AtomicBool::new(false);
+/// The widget's line from the game (position, speed, time of day), set by the trainer.
+pub static INFO: Mutex<String> = Mutex::new(String::new());
+/// The colour theme (an index into the drawing's themes); [`THEME_AUTO`]: by the date.
+pub static THEME: AtomicU8 = AtomicU8::new(THEME_AUTO);
+pub const THEME_AUTO: u8 = u8::MAX;
+/// The names of the themes, in their order.
+pub const THEMES: [&str; 4] = ["Fatality", "Océan", "Coucher de soleil", "Noël"];
+/// Snow falls in the header (the Christmas theme).
+pub static SNOW: AtomicBool = AtomicBool::new(true);
+
+/// The theme in use: the one picked, or by the date (Christmas in December).
+pub fn theme() -> usize {
+    match THEME.load(Ordering::Relaxed) {
+        THEME_AUTO => {
+            if local_month() == 12 {
+                3
+            } else {
+                0
+            }
+        }
+        t => usize::from(t).min(THEMES.len() - 1),
+    }
+}
+
+/// The month of the PC's clock (1..=12).
+pub fn local_month() -> u16 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            weekday: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(t: *mut SystemTime);
+        }
+        let mut t = SystemTime { year: 0, month: 0, weekday: 0, day: 0, hour: 0, minute: 0, second: 0, ms: 0 };
+        // SAFETY: room for the answer.
+        unsafe { GetLocalTime(&mut t) };
+        t.month
+    }
+    #[cfg(not(windows))]
+    {
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saved settings: `modmenu.ini` (`key = value` lines) in `FATALITY_HOME`, `VICTORY_HOME` or
+// `%LOCALAPPDATA%\Fatality`.
+
+/// The settings, read once and written back at each change.
+pub fn settings() -> &'static Mutex<Settings> {
+    static S: OnceLock<Mutex<Settings>> = OnceLock::new();
+    S.get_or_init(|| {
+        let s = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Settings::parse(&t)).unwrap_or_default();
+        Mutex::new(s)
+    })
+}
+
+/// The file the settings are kept in.
+pub fn settings_file() -> Option<std::path::PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    set("FATALITY_HOME").or_else(|| set("VICTORY_HOME")).or_else(|| set("LOCALAPPDATA").map(|b| b.join("Fatality"))).map(|d| d.join("modmenu.ini"))
+}
+
+/// Settings as ordered `key = value` pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub map: BTreeMap<String, String>,
+}
+
+impl Settings {
+    /// Reads `key = value` lines; `#` and `;` start comments, other lines are skipped.
+    pub fn parse(text: &str) -> Settings {
+        let map = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+        Settings { map }
+    }
+    pub fn text(&self) -> String {
+        let mut out = String::from("# Fatality: the F2 menu's settings (written by the menu)\n");
+        for (k, v) in &self.map {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+        out
+    }
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.map.get(key).map(String::as_str)
+    }
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        self.get(key).map(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+    }
+    /// The values whose keys start with `prefix`, with the rest of their key.
+    pub fn with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        self.map.range(prefix.to_owned()..).take_while(move |(k, _)| k.starts_with(prefix)).map(move |(k, v)| (&k[prefix.len()..], v.as_str()))
+    }
+    /// Sets `key` (`None`: removes it); whether anything changed.
+    pub fn set(&mut self, key: &str, value: Option<String>) -> bool {
+        let value = value.map(|v| v.replace(['\r', '\n'], " "));
+        match value {
+            Some(v) => self.map.insert(key.to_owned(), v.clone()).as_ref() != Some(&v),
+            None => self.map.remove(key).is_some(),
+        }
+    }
+}
+
+/// Sets a setting and writes the file (off the caller's thread).
+pub fn save_setting(key: &str, value: Option<String>) {
+    let text = {
+        let mut s = settings().lock().unwrap_or_else(|e| e.into_inner());
+        if !s.set(key, value) {
+            return;
+        }
+        s.text()
+    };
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = settings_file() else { return };
+    std::thread::spawn(move || {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Written aside then moved, so a crash never leaves half a file.
+        let tmp = path.with_extension("ini.tmp");
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    });
+}
+
+/// A saved setting.
+pub fn setting(key: &str) -> Option<String> {
+    settings().lock().unwrap_or_else(|e| e.into_inner()).get(key).map(str::to_owned)
+}
+
+/// Applies the drawing's saved settings (theme, snow, widget).
+pub fn load_drawing_settings() {
+    let s = settings().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = s.get("theme") {
+        let t = THEMES.iter().position(|n| fold(n) == fold(t)).map_or(THEME_AUTO, |i| i as u8);
+        THEME.store(t, Ordering::Relaxed);
+    }
+    if let Some(on) = s.flag("snow") {
+        SNOW.store(on, Ordering::Relaxed);
+    }
+    if let Some(on) = s.flag("info") {
+        INFO_ON.store(on, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search.
+
+/// Text for matching: lower case, French accents taken off, runs of other characters as one
+/// space.
+pub fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = true;
+    for c in s.chars().flat_map(char::to_lowercase) {
+        let c = match c {
+            'à' | 'â' | 'ä' | 'á' => 'a',
+            'ç' => 'c',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' | 'í' => 'i',
+            'ô' | 'ö' | 'ó' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' => 'u',
+            'ÿ' => 'y',
+            'œ' => {
+                out.push('o');
+                'e'
+            }
+            'æ' => {
+                out.push('a');
+                'e'
+            }
+            c if c.is_ascii_alphanumeric() => c,
+            _ => ' ',
+        };
+        if c == ' ' {
+            if !space {
+                out.push(' ');
+            }
+            space = true;
+        } else {
+            out.push(c);
+            space = false;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// How well `text` matches the search `query` (both as typed): `None` when some word of the
+/// query is in no word of the text; lower is better (a word that starts the same counts more).
+pub fn score(text: &str, query: &str) -> Option<u32> {
+    let (text, query) = (fold(text), fold(query));
+    if query.is_empty() {
+        return Some(0);
+    }
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut total = 0;
+    for q in query.split(' ') {
+        let best = words.iter().enumerate().filter_map(|(i, w)| if w.starts_with(q) { Some(i as u32) } else if w.contains(q) { Some(100 + i as u32) } else { None }).min()?;
+        total += best;
+    }
+    Some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_tell_their_kind() {
+        assert_eq!(Row::new("A", "ON").shown_kind(), Kind::Toggle(true));
+        assert_eq!(Row::new("A", "OFF").shown_kind(), Kind::Toggle(false));
+        assert_eq!(Row::new("A", ">").shown_kind(), Kind::Link);
+        assert_eq!(Row::new("A", "").shown_kind(), Kind::Action);
+        assert_eq!(Row::new("A", "X2").shown_kind(), Kind::Choice);
+        assert_eq!(Row::new("A", "x").kind(Kind::Slider(0.5)).shown_kind(), Kind::Slider(0.5));
+        let soon = Row::off("Armure", "");
+        assert!(soon.disabled);
+        assert_eq!(soon.badge, Badge::Soon);
+    }
+
+    #[test]
+    fn folding_and_scores() {
+        assert_eq!(fold("Véhicule  INDESTRUCTIBLE !"), "vehicule indestructible");
+        assert_eq!(fold("Cœur"), "coeur");
+        assert_eq!(score("Mode dieu", "dieu"), Some(1));
+        assert_eq!(score("Mode dieu", "mod"), Some(0));
+        assert_eq!(score("Mode dieu", "ieu"), Some(101));
+        assert_eq!(score("Mode dieu", "voiture"), None);
+        assert_eq!(score("Téléporter au point", "tele point"), Some(2));
+        assert!(score("Bravado Buffalo", "buf").unwrap() < score("Super Buffalo", "uff").unwrap());
+        assert_eq!(score("anything", ""), Some(0));
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let s = Settings::parse("# comment\n theme = Noël \nfav.vehicle.0123=1\n\nbad line\n;x=y\nbookmark.Plage = 1.0 2.0 3.0\n");
+        assert_eq!(s.get("theme"), Some("Noël"));
+        assert_eq!(s.get("fav.vehicle.0123"), Some("1"));
+        assert_eq!(s.get("x"), None);
+        let favs: Vec<_> = s.with_prefix("fav.vehicle.").collect();
+        assert_eq!(favs, vec![("0123", "1")]);
+        let again = Settings::parse(&s.text());
+        assert_eq!(again, s);
+        let mut t = again;
+        assert!(t.set("info", Some("1".into())));
+        assert!(!t.set("info", Some("1".into())));
+        assert_eq!(t.flag("info"), Some(true));
+        assert!(t.set("info", None));
+        assert!(!t.set("info", None));
+        assert!(t.set("k", Some("a\nb".into())));
+        assert_eq!(t.get("k"), Some("a b"));
+    }
+
+    #[test]
+    fn toasts_queue() {
+        toast("Véhicule apparu", Tone::Ok);
+        let t = take_toasts();
+        assert!(t.iter().any(|(s, tone)| s == "Véhicule apparu" && *tone == Tone::Ok));
+    }
+}

@@ -425,7 +425,7 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed || crate::modmenu_api::CLEAN.load(Ordering::Relaxed) {
             return;
         }
         let began = Instant::now();
