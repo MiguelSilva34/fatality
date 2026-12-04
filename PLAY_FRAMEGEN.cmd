@@ -24,7 +24,8 @@ echo ================================================
 echo   GTA VI - Fatality, DLSS + frame generation
 echo   (RTX 50: frame generation 4x automatically)
 echo ================================================
-echo   1. Series X 1440p + DLSS Quality + frame gen   (recommended)
+echo   1. Recommended: Series X 1440p + DLSS Quality + frame gen
+echo      (on a PC of 16 GB: Series S + DLSS Quality, no frame gen - the least memory)
 echo   2. Series X 1440p + DLSS Quality, no frame gen
 echo   3. Series S + DLSS Quality + frame gen         (faster, softer)
 echo   4. Series X 1440p + DLSS Performance + frame gen
