@@ -660,6 +660,89 @@ pub(crate) fn readable(p: usize) -> bool {
     p >= 0x10000 && p < 0x7fff_ffff_0000 && p % 8 == 0
 }
 
+/// Copies `out.len()` bytes from `from` into `out` behind the guard: a place that is not
+/// mapped gives `false` instead of ending the game (and a lazy view is mapped by the layer's
+/// own handlers, which see the fault first).
+///
+/// # Safety
+/// Only reads `from`.
+pub(crate) unsafe fn read_guarded(from: usize, out: &mut [u8]) -> bool {
+    if from < 0x10000 || from.checked_add(out.len()).is_none_or(|end| end > 0x7fff_ffff_0000) {
+        return false;
+    }
+    #[repr(C)]
+    struct Job {
+        from: usize,
+        to: *mut u8,
+        len: usize,
+    }
+    extern "C" fn copy(job: *mut u8) {
+        // SAFETY: the job below; a fault here is the guard's (nothing to drop is held).
+        unsafe {
+            let j = &*(job as *const Job);
+            for k in 0..j.len {
+                j.to.add(k).write(((j.from + k) as *const u8).read_volatile());
+            }
+        }
+    }
+    let mut job = Job { from, to: out.as_mut_ptr(), len: out.len() };
+    // SAFETY: our own function with its job.
+    !unsafe { guarded(copy as *const () as usize, (&raw mut job).cast()) }
+}
+
+/// A `u32` read behind the guard ([`read_guarded`]).
+///
+/// # Safety
+/// Only reads `at`.
+pub(crate) unsafe fn peek_u32(at: usize) -> Option<u32> {
+    let mut b = [0u8; 4];
+    // SAFETY: as the caller promises.
+    unsafe { read_guarded(at, &mut b) }.then(|| u32::from_le_bytes(b))
+}
+
+/// A `u64` read behind the guard ([`read_guarded`]).
+///
+/// # Safety
+/// Only reads `at`.
+pub(crate) unsafe fn peek_u64(at: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    // SAFETY: as the caller promises.
+    unsafe { read_guarded(at, &mut b) }.then(|| u64::from_le_bytes(b))
+}
+
+/// The title's build that the fixed addresses and layouts read here were found in (1.0.2.1:
+/// the time stamp of its PE header).
+pub const KNOWN_BUILD: u32 = 1_794_606_036;
+
+/// Whether the title is the build of [`KNOWN_BUILD`]: what reads fixed places of its image
+/// (the collector's handle function, the vehicle table) or the layout of the arrays some
+/// natives fill runs only then. Looked at once the natives are found.
+pub fn known_build() -> bool {
+    // 0: not looked at yet; 1: the known build; 2: another one.
+    static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match SEEN.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let Some(n) = natives() else { return false };
+            // SAFETY: the image's headers: the DOS header's offset of the PE header, its
+            // signature and its time stamp; only read, behind the guard.
+            let stamp = unsafe {
+                peek_u32(n.base + 0x3c).and_then(|pe| {
+                    let pe = n.base + pe as usize;
+                    if peek_u32(pe) == Some(0x4550) { peek_u32(pe + 8) } else { None }
+                })
+            };
+            let known = stamp == Some(KNOWN_BUILD);
+            if !known {
+                tracing::warn!(?stamp, expected = KNOWN_BUILD, "mod menu: another build of the title; what reads its fixed addresses is turned off");
+            }
+            SEEN.store(if known { 1 } else { 2 }, Ordering::Relaxed);
+            known
+        }
+    }
+}
+
 /// The first return address above `slot` into the image's code outside the natives: the
 /// script machine's call of the handler.
 ///
@@ -1043,12 +1126,14 @@ fn learn_space(ctx: usize, cell: usize, into: &'static Mutex<Option<(usize, u32)
 /// On a script thread; `obj` is what such a native returned.
 pub unsafe fn pin_object(obj: u64) -> bool {
     let Some(n) = natives() else { return false };
-    if !readable(obj as usize) {
+    if !readable(obj as usize) || !known_build() {
         return false;
     }
     let at = n.base + 0x5171EC0;
-    // SAFETY: the title's code: `mov rdx, rcx` right after the thread's TLS load.
-    let known = unsafe { std::slice::from_raw_parts((at + 9) as *const u8, 3) } == [0x48, 0x89, 0xca];
+    // The title's code: `mov rdx, rcx` right after the thread's TLS load.
+    let mut code = [0u8; 3];
+    // SAFETY: only read, behind the guard.
+    let known = unsafe { read_guarded(at + 9, &mut code) } && code == [0x48, 0x89, 0xca];
     if !known {
         tracing::warn!("mod menu: the collector's handle function is not the one known; the task is not kept");
         return false;

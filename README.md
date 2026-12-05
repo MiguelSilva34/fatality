@@ -124,8 +124,10 @@ favourites, hotkeys and bookmarks are kept in `modmenu.ini` in `%LOCALAPPDATA%\F
 functions locally: **single player only**, nothing is sent over the network and the save is not
 edited. `FATALITY_MOD_MENU_BLEND=0` draws the menu without see-through (a plain copy).
 The menu's letters are made during the loading screens, so opening it does not stall a frame;
-shown, it costs about 0.1 ms a frame, and nothing when hidden. The keys and the pad only work
-while the game's window is in front.
+shown, it costs about 0.1 ms a frame (the page is read again only when it changes). Hidden, it
+draws nothing; a small thread still reads F2, the numeric keypad and the pad (an empty pad slot
+is looked at every 2 s only). The keys and the pad only work while the game's window is in
+front, and a key that closes the menu is kept from the game until it is let go.
 
 ## Gallery
 

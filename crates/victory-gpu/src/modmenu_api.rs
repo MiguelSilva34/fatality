@@ -140,7 +140,16 @@ pub trait Model: Send {
     fn bind(&mut self, _i: usize, _key: u8) {}
     /// A numeric keypad key (1..=9) pressed with the menu closed.
     fn hotkey(&mut self, _key: u8) {}
+    /// Changes whenever [`Model::path`], [`Model::rows`], [`Model::note`] or [`Model::query`]
+    /// may have changed: the menu reads them again only then. [`ALWAYS`] (the default): read
+    /// them every frame.
+    fn revision(&self) -> u64 {
+        ALWAYS
+    }
 }
+
+/// A [`Model::revision`] that asks for the page to be read every frame.
+pub const ALWAYS: u64 = u64::MAX;
 
 pub static MODEL: Mutex<Option<Box<dyn Model>>> = Mutex::new(None);
 
@@ -149,9 +158,10 @@ pub fn set_model(model: Box<dyn Model>) {
     *MODEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(model);
 }
 
-/// The menu is asked for (`FATALITY_MOD_MENU=1`).
+/// The menu is asked for (`FATALITY_MOD_MENU=1`; read once).
 pub fn wanted() -> bool {
-    flag("MOD_MENU").as_deref() == Some("1")
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| flag("MOD_MENU").as_deref() == Some("1"))
 }
 
 /// A switch of the menu, by its `FATALITY_...` name or its `VICTORY_...` one (the launcher
@@ -165,7 +175,8 @@ pub fn flag(name: &str) -> Option<String> {
 /// Keys for the menu from elsewhere (the research REPL, tests): `F2`, `Up`, `Down`, `Left`,
 /// `Right`, `Enter`, `Back`, `Esc`, `PgUp`, `PgDn`, `Home`, `End`, `Fav`, `Tab`, `Num<1-9>`
 /// (a hotkey: bound when the menu is open, run when closed), `Text:<letters>` (typed; `_` is a
-/// space).
+/// space); for tests, `Hold:<ms>` (a key counted as held that long) and `F1` (the F1 menu
+/// shown).
 pub static INJECTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 // ---------------------------------------------------------------------------------------------
@@ -271,9 +282,34 @@ pub fn local_month() -> u16 {
 pub fn settings() -> &'static Mutex<Settings> {
     static S: OnceLock<Mutex<Settings>> = OnceLock::new();
     S.get_or_init(|| {
-        let s = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Settings::parse(&t)).unwrap_or_default();
+        let Some(path) = settings_file() else { return Mutex::new(Settings::default()) };
+        let (s, keep) = read_settings(std::fs::read(&path));
+        if keep {
+            // Not read as written: the file is copied aside before the first write.
+            tracing::warn!("mod menu: the settings file was not read whole; a copy (modmenu.ini.bak) is kept before it is written");
+            BACK_UP.store(true, Ordering::Relaxed);
+        }
         Mutex::new(s)
     })
+}
+
+/// The settings file must be copied aside (`modmenu.ini.bak`) before it is written: it was
+/// there but not read whole.
+static BACK_UP: AtomicBool = AtomicBool::new(false);
+
+/// The settings from the file's bytes (a UTF-8 byte order mark is skipped, bytes that are not
+/// UTF-8 replaced); `true` when the file must be kept before it is written over (it was not
+/// read, or not read whole). A file that is not there is no settings, and nothing to keep.
+fn read_settings(read: std::io::Result<Vec<u8>>) -> (Settings, bool) {
+    match read {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let whole = matches!(text, std::borrow::Cow::Borrowed(_));
+            (Settings::parse(text.strip_prefix('\u{feff}').unwrap_or(&text)), !whole)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), false),
+        Err(_) => (Settings::default(), true),
+    }
 }
 
 /// The file the settings are kept in.
@@ -318,8 +354,14 @@ impl Settings {
     pub fn with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
         self.map.range(prefix.to_owned()..).take_while(move |(k, _)| k.starts_with(prefix)).map(move |(k, v)| (&k[prefix.len()..], v.as_str()))
     }
-    /// Sets `key` (`None`: removes it); whether anything changed.
+    /// Sets `key` (`None`: removes it); whether anything changed. A key keeps no `=`, line
+    /// break or leading `#` / `;` (they would not read back).
     pub fn set(&mut self, key: &str, value: Option<String>) -> bool {
+        let key = key.replace(['=', '\r', '\n'], "-");
+        let key = key.trim().trim_start_matches(['#', ';']).trim();
+        if key.is_empty() {
+            return false;
+        }
         let value = value.map(|v| v.replace(['\r', '\n'], " "));
         match value {
             Some(v) => self.map.insert(key.to_owned(), v.clone()).as_ref() != Some(&v),
@@ -356,10 +398,19 @@ pub fn save_setting(key: &str, value: Option<String>) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // A file that was not read whole is copied aside first, and not written over without it.
+        if BACK_UP.load(Ordering::Relaxed) && path.exists() {
+            if let Err(e) = std::fs::copy(&path, path.with_extension("ini.bak")) {
+                tracing::warn!(error = %e, "mod menu: the settings file could not be copied aside; it is not written");
+                return;
+            }
+            BACK_UP.store(false, Ordering::Relaxed);
+        }
         // Written aside then moved, so a crash never leaves half a file.
         let tmp = path.with_extension("ini.tmp");
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
             let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(error = %e, "mod menu: the settings file could not be written");
         }
     });
 }
@@ -489,6 +540,24 @@ mod tests {
         assert!(!t.set("info", None));
         assert!(t.set("k", Some("a\nb".into())));
         assert_eq!(t.get("k"), Some("a b"));
+        // Keys that would not read back are mended.
+        assert!(t.set("#a=b\nc", Some("1".into())));
+        assert_eq!(t.get("a-b-c"), Some("1"));
+        assert!(!t.set(" ;# ", Some("1".into())));
+        assert_eq!(Settings::parse(&t.text()), t);
+    }
+
+    #[test]
+    fn settings_files_not_read_whole_are_kept() {
+        let (s, keep) = read_settings(Ok(b"\xef\xbb\xbftheme = Noel\nsnow = 0\n".to_vec()));
+        assert_eq!((s.get("theme"), s.get("snow"), keep), (Some("Noel"), Some("0"), false), "a byte order mark is skipped");
+        let (s, keep) = read_settings(Ok(b"fav.player|Mode dieu = 1\nname = \xff\n".to_vec()));
+        assert_eq!(s.get("fav.player|Mode dieu"), Some("1"));
+        assert!(keep, "bytes that are not UTF-8: a copy is kept");
+        let (s, keep) = read_settings(Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!((s, keep), (Settings::default(), false));
+        let (_, keep) = read_settings(Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(keep, "a file that could not be read is not written over without a copy");
     }
 
     #[test]

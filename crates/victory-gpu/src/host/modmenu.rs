@@ -9,11 +9,15 @@
 //! favourite, Tab or X searches every page (type letters), a numeric keypad key 1-9 ties the
 //! line to that key, which then runs it with the menu closed. While it is shown the title gets
 //! neither keyboard nor pad (`crate::modmenu_api::MOD_MENU_OPEN`, read by the input module).
+//! A key that closes it is kept from the title until it is let go (`HELD`). The F1 menu and
+//! this one are never shown together: F1 shown hides this one, and only F2 is read meanwhile.
 //!
 //! Everything moves by the clock (`anim.rs`), so the slides take the same time at 16 or 60
 //! frames a second. The picture is made on the CPU (`paint.rs`, letters from Windows in
 //! `text.rs`) and only when something changed or moves; it is laid over the game's picture
-//! with real transparency by a small blending pass (`gpu.rs`). Closed, the menu costs nothing.
+//! with real transparency by a small blending pass (`gpu.rs`). Closed, it draws nothing (its
+//! keys thread still reads F2, the keypad and the pad). The model's page is read again only when
+//! its revision changes (`Model::revision`).
 //!
 //! What the pages hold and do is the model's (`crate::modmenu_api::Model`, set by the layer
 //! above); this file only draws and reads input.
@@ -25,7 +29,7 @@ mod paint;
 mod text;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,7 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use self::anim::{Ease, Tween, first_shown};
 use self::paint::{List, Painter, Scene};
 use super::{Host, HostList};
-use crate::modmenu_api::{CLEAN, INFO, INFO_ON, Kind, MOD_MENU_OPEN, MODEL, Tone};
+use crate::modmenu_api::{ALWAYS, CLEAN, INFO, INFO_ON, Kind, MOD_MENU_OPEN, MODEL, Tone};
 
 /// How long things move.
 const OPEN: Duration = Duration::from_millis(170);
@@ -56,6 +60,22 @@ const TOAST_LIFE: Duration = Duration::from_millis(2600);
 /// Letters are read for the model (its page takes typed text).
 static TYPING: AtomicBool = AtomicBool::new(false);
 
+/// The menu's keys and pad buttons held down now (bit `i` for `read_keys`'s `KEYS[i]`, the
+/// pad's buttons from bit 16), with the game's window in front.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// A key held for a REPL test ([`Key::Hold`]) until then.
+static TEST_HELD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// [`HELD`], with the REPL's held key (bit 63).
+fn held() -> u64 {
+    let test = TEST_HELD.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t);
+    HELD.load(Ordering::Relaxed) | if test { 1 << 63 } else { 0 }
+}
+
+/// How long a closed menu may keep the game's input while keys stay held.
+const HOLD_MAX: Duration = Duration::from_millis(1500);
+
 // ---------------------------------------------------------------------------------------------
 // Input: the keyboard (with the focus) and the pads, read on a thread of their own.
 
@@ -69,6 +89,8 @@ enum Key {
     Enter,
     /// Backspace or B: erases a letter of a search, else goes back.
     Back,
+    /// Backspace held: erases letters only (never leaves the page or closes the menu).
+    BackRepeat,
     /// Esc: goes back.
     Esc,
     PgUp,
@@ -80,6 +102,11 @@ enum Key {
     /// A numeric keypad key, 1..=9.
     Num(u8),
     Char(char),
+    /// From the REPL only (`Hold:<ms>`): a key counted as held for that long (tests of the
+    /// closing that waits for keys to be let go).
+    Hold(u16),
+    /// From the REPL only (`F1`): the F1 menu shown, as its key does.
+    Settings,
 }
 
 fn pressed() -> &'static Mutex<Vec<Key>> {
@@ -99,8 +126,12 @@ fn keys_named(k: &str) -> Vec<Key> {
     if let Some(n) = k.strip_prefix("Num").and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=9).contains(n)) {
         return vec![Key::Num(n)];
     }
+    if let Some(ms) = k.strip_prefix("Hold:").and_then(|n| n.parse::<u16>().ok()) {
+        return vec![Key::Hold(ms)];
+    }
     let key = match k {
         "F2" => Key::Toggle,
+        "F1" => Key::Settings,
         "Up" => Key::Up,
         "Down" => Key::Down,
         "Left" => Key::Left,
@@ -173,7 +204,14 @@ fn read_keys() {
     let mut letters_was = [false; 256];
     let mut pad_was = 0u16;
     let mut pad_since: Option<(u16, Instant)> = None;
-    let repeats = |k: Key| matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::PgUp | Key::PgDn | Key::Back);
+    // The pad's slot, and when the empty slots were last looked at (XInput is slow on empty
+    // slots on some machines: they are looked at again every 2 s only).
+    let mut pad_slot: Option<u32> = None;
+    let mut slots_seen: Option<Instant> = None;
+    // Held keys repeat after 0.35 s, every 70 ms; Backspace only while typing, and then it only
+    // erases.
+    let repeats = |k: Key, typing: bool| matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::PgUp | Key::PgDn) || (k == Key::Back && typing);
+    let letters: Vec<u16> = (u16::from(b'A')..=u16::from(b'Z')).chain(u16::from(b'0')..=u16::from(b'9')).chain([VK_SPACE]).collect();
     loop {
         std::thread::sleep(Duration::from_millis(10));
         let mut out = Vec::new();
@@ -186,22 +224,29 @@ fn read_keys() {
         let ours = process == std::process::id();
         let open = MOD_MENU_OPEN.load(Ordering::Relaxed);
         let typing = open && TYPING.load(Ordering::Relaxed);
+        // The F1 menu has the keys while it is shown: only F2 (which shows this one) is read.
+        let f1 = crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+        let mut held = 0u64;
         for (i, &(vk, key)) in KEYS.iter().enumerate() {
             // F is a letter while typing.
             let skip = typing && key == Key::Fav;
             // SAFETY: a plain query.
             let down = ours && !skip && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-            if down && !was[i] {
+            if down {
+                held |= 1 << i;
+            }
+            let read = !f1 || key == Key::Toggle;
+            if down && !was[i] && read {
                 out.push(key);
                 held_since[i] = Some(Instant::now());
-            } else if down && repeats(key) {
-                // Held: repeats after 0.35 s, every 70 ms.
-                if let Some(t) = held_since[i]
-                    && t.elapsed() > Duration::from_millis(350)
-                {
-                    out.push(key);
-                    held_since[i] = Some(t + Duration::from_millis(70));
-                }
+            } else if down
+                && read
+                && repeats(key, typing)
+                && let Some(t) = held_since[i]
+                && t.elapsed() > Duration::from_millis(350)
+            {
+                out.push(if key == Key::Back { Key::BackRepeat } else { key });
+                held_since[i] = Some(t + Duration::from_millis(70));
             }
             was[i] = down;
         }
@@ -213,32 +258,50 @@ fn read_keys() {
             new
         };
         for n in 1..=9u8 {
-            if edge(0x60 + u16::from(n)) {
+            if edge(0x60 + u16::from(n)) && !f1 {
                 out.push(Key::Num(n));
             }
         }
-        if typing {
-            for vk in (u16::from(b'A')..=u16::from(b'Z')).chain(u16::from(b'0')..=u16::from(b'9')).chain([VK_SPACE]) {
+        if typing && !f1 {
+            for &vk in &letters {
                 if edge(vk) {
                     out.push(Key::Char((vk as u8 as char).to_ascii_lowercase()));
                 }
             }
-        }
-        // The first pad XInput has; only with the game's window in front, as the keyboard (a pad
-        // used in another window must not open the menu or run its lines).
-        let mut buttons = 0u16;
-        for slot in (0..4).filter(|_| ours) {
-            let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
-            // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot, &mut st) } == 0 {
-                buttons = st.Gamepad.wButtons;
-                break;
+        } else {
+            // Not typing: a letter let go meanwhile is seen pressed at the next search.
+            for &vk in &letters {
+                letters_was[vk as usize] = false;
             }
         }
+        // The pad XInput has; only with the game's window in front, as the keyboard (a pad used
+        // in another window must not open the menu or run its lines).
+        let mut buttons = 0u16;
+        if ours {
+            if pad_slot.is_none() && slots_seen.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                slots_seen = Some(Instant::now());
+                pad_slot = (0..4).find(|&slot| {
+                    let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
+                    // SAFETY: room for the state.
+                    unsafe { XInputGetState(slot, &mut st) == 0 }
+                });
+            }
+            if let Some(slot) = pad_slot {
+                let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
+                // SAFETY: room for the state.
+                if unsafe { XInputGetState(slot, &mut st) } == 0 {
+                    buttons = st.Gamepad.wButtons;
+                } else {
+                    pad_slot = None;
+                }
+            }
+        }
+        held |= u64::from(buttons) << 16;
+        HELD.store(held, Ordering::Relaxed);
         let new = buttons & !pad_was;
         if new & 0x0008 != 0 && buttons & 0x0020 != 0 {
             out.push(Key::Toggle);
-        } else if open {
+        } else if open && !f1 {
             for &(b, key) in &PAD {
                 if new & b != 0 {
                     out.push(key);
@@ -291,16 +354,16 @@ impl Toast {
     }
 }
 
-/// Everything a panel repaint depends on, rounded: a repaint only when it differs.
+/// Everything a panel repaint depends on, rounded: a repaint only when it differs. The page's
+/// text (path, rows, note) is told by its generation, not copied.
 #[derive(Clone, PartialEq, Default)]
 struct Painted {
-    path: Vec<String>,
-    list: List,
+    content: u64,
+    at: usize,
     bar: i32,
     scroll: i32,
     slide: i32,
     knobs: Vec<i32>,
-    note: String,
     theme: usize,
 }
 
@@ -317,6 +380,10 @@ struct Cost {
     n: u32,
     total: Duration,
     max: Duration,
+    /// The frames' own work (keys, the page read from the model) meanwhile.
+    frames: u32,
+    frame_total: Duration,
+    frame_max: Duration,
     since: Option<Instant>,
 }
 
@@ -324,10 +391,16 @@ struct Cost {
 pub(super) struct ModMenu {
     on: bool,
     at: usize,
-    /// The model's page as last read: path, list, note.
+    /// The model's page as last read: path, list, note; `content` changes when they do.
     path: Vec<String>,
     list: List,
     note: String,
+    content: u64,
+    /// The model's revision they were read at (`None`: not read yet).
+    read_at: Option<u64>,
+    /// Closed by a key still held: the game gets its input back once the keys held then are
+    /// let go (or after [`HOLD_MAX`]), so it never sees them pressed.
+    closing: Option<(Instant, u64)>,
     first: usize,
     open: Tween,
     bar: Tween,
@@ -340,6 +413,8 @@ pub(super) struct ModMenu {
     /// first opening then costs no hitch.
     making: Option<(i32, std::sync::mpsc::Receiver<Painter>)>,
     gpu: Option<gpu::Gpu>,
+    /// Drawings of a former scale, let go some frames later (the card may still read them).
+    retired: Vec<(gpu::Gpu, u32)>,
     failed: bool,
     painted: Option<Painted>,
     header_at: Option<Instant>,
@@ -369,6 +444,9 @@ impl ModMenu {
             path: Vec::new(),
             list: List::default(),
             note: String::new(),
+            content: 0,
+            read_at: None,
+            closing: None,
             first: 0,
             open: Tween::still(0.0, now),
             bar: Tween::still(0.0, now),
@@ -378,6 +456,7 @@ impl ModMenu {
             painter: None,
             making: None,
             gpu: None,
+            retired: Vec::new(),
             failed: false,
             painted: None,
             header_at: None,
@@ -400,33 +479,57 @@ impl ModMenu {
         self.count_frame(now);
         let mut keys = std::mem::take(&mut *pressed().lock().unwrap_or_else(|e| e.into_inner()));
         keys.extend(std::mem::take(&mut *crate::modmenu_api::INJECTED.lock().unwrap_or_else(|e| e.into_inner())).iter().flat_map(|k| keys_named(k)));
+        // The REPL's test keys.
+        keys.retain(|k| match *k {
+            Key::Hold(ms) => {
+                *TEST_HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + Duration::from_millis(u64::from(ms)));
+                false
+            }
+            Key::Settings => {
+                crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                false
+            }
+            _ => true,
+        });
+        // The F1 menu and this one are not shown together: F1 shown closes this one (F1 keeps the
+        // game's input itself), and only F2 is read meanwhile (no line, no hotkey).
+        let f1 = crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+        if f1 {
+            keys.retain(|k| *k == Key::Toggle);
+            if MOD_MENU_OPEN.swap(false, Ordering::Relaxed) {
+                tracing::info!("mod menu: hidden by the F1 menu");
+            }
+            self.closing = None;
+        }
+        self.release_held(now);
         let mut guard = MODEL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(model) = guard.as_mut() else { return };
         model.frame();
         for key in keys {
-            let open = MOD_MENU_OPEN.load(Ordering::Relaxed);
-            match key {
-                Key::Toggle => {
-                    // In clean recording, F2 ends it and shows the menu.
-                    let show = !open || CLEAN.swap(false, Ordering::Relaxed);
-                    MOD_MENU_OPEN.store(show, Ordering::Relaxed);
-                    tracing::info!(open = show, "mod menu: shown or hidden");
-                    // The F1 menu and this one are not shown together.
-                    if show {
-                        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
-                    }
-                    continue;
+            let shown = MOD_MENU_OPEN.load(Ordering::Relaxed) && self.closing.is_none();
+            if key == Key::Toggle {
+                let show = toggled(shown, CLEAN.swap(false, Ordering::Relaxed));
+                if show {
+                    MOD_MENU_OPEN.store(true, Ordering::Relaxed);
+                    self.closing = None;
+                    crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+                } else {
+                    self.close(now);
                 }
-                Key::Num(n) if !open => {
-                    model.hotkey(n);
-                    continue;
-                }
-                _ => {}
-            }
-            if !open {
+                tracing::info!(open = show, "mod menu: shown or hidden");
                 continue;
             }
-            let n = model.rows().len().max(1);
+            if self.closing.is_some() {
+                continue;
+            }
+            if !shown {
+                if let Key::Num(n) = key {
+                    model.hotkey(n);
+                }
+                continue;
+            }
+            self.refresh(&**model, now);
+            let n = self.list.rows.len().max(1);
             let typing = model.query().is_some();
             match key {
                 Key::Up => self.at = (self.at + n - 1) % n,
@@ -438,50 +541,106 @@ impl ModMenu {
                 Key::Left => model.adjust(self.at, -1),
                 Key::Right => model.adjust(self.at, 1),
                 Key::Enter => {
-                    if model.rows().get(self.at).is_some_and(|r| !r.disabled) {
+                    if self.list.rows.get(self.at).is_some_and(|r| !r.disabled) {
                         model.activate(self.at);
+                    }
+                }
+                Key::BackRepeat => {
+                    if typing {
+                        model.erase();
                     }
                 }
                 Key::Back if typing && model.erase() => {}
                 Key::Back | Key::Esc => {
                     if !model.back() {
-                        MOD_MENU_OPEN.store(false, Ordering::Relaxed);
+                        self.close(now);
                     }
                 }
                 Key::Char(c) if typing => model.type_char(c),
                 Key::Fav => model.favourite(self.at),
                 Key::Tab => model.search(),
                 Key::Num(k) => model.bind(self.at, k),
-                Key::Char(_) | Key::Toggle => {}
+                Key::Char(_) | Key::Toggle | Key::Hold(_) | Key::Settings => {}
             }
             if let Some(at) = model.take_cursor() {
                 self.at = at;
+            }
+            // A line that hid the menu (clean recording): the keys held kept from the game too.
+            if !MOD_MENU_OPEN.load(Ordering::Relaxed) {
+                MOD_MENU_OPEN.store(true, Ordering::Relaxed);
+                self.close(now);
             }
         }
         if let Some(at) = model.take_cursor() {
             self.at = at;
         }
-        let open = MOD_MENU_OPEN.load(Ordering::Relaxed);
-        if open {
-            let rows = model.rows();
-            self.at = self.at.min(rows.len().saturating_sub(1));
-            let path = model.path();
-            TYPING.store(model.query().is_some(), Ordering::Relaxed);
-            self.note = model.note();
-            self.follow(path, List { rows, at: self.at }, now);
+        let visible = MOD_MENU_OPEN.load(Ordering::Relaxed) && self.closing.is_none();
+        if visible {
+            self.refresh(&**model, now);
         } else {
             TYPING.store(false, Ordering::Relaxed);
         }
         drop(guard);
         let shown = self.open.target() > 0.5;
-        if open != shown {
-            if open {
+        if visible != shown {
+            if visible {
                 self.open.go(1.0, OPEN, Ease::Out, now);
             } else {
                 self.open.go(0.0, CLOSE, Ease::In, now);
             }
         }
         self.notices(now);
+        if visible || shown {
+            let c = &mut self.cost;
+            let took = now.elapsed();
+            c.frames += 1;
+            c.frame_total += took;
+            c.frame_max = c.frame_max.max(took);
+        }
+        self.log_cost(now);
+    }
+
+    /// Hides the menu; the game gets its input back once the keys held now are let go.
+    fn close(&mut self, now: Instant) {
+        let held = held();
+        if held == 0 {
+            MOD_MENU_OPEN.store(false, Ordering::Relaxed);
+            self.closing = None;
+        } else {
+            self.closing = Some((now, held));
+        }
+    }
+
+    /// Closed with keys held: the game's input back once they are let go.
+    fn release_held(&mut self, now: Instant) {
+        if let Some((since, keys)) = self.closing
+            && (held() & keys == 0 || now.saturating_duration_since(since) >= HOLD_MAX)
+        {
+            self.closing = None;
+            MOD_MENU_OPEN.store(false, Ordering::Relaxed);
+            tracing::info!(held_ms = now.saturating_duration_since(since).as_millis() as u64, "mod menu: the game's input given back (the keys were let go)");
+        }
+    }
+
+    /// The model's page read again when its revision changed (every frame for [`ALWAYS`]); the
+    /// picked line followed in any case.
+    fn refresh(&mut self, model: &dyn crate::modmenu_api::Model, now: Instant) {
+        let rev = model.revision();
+        if rev != ALWAYS && self.read_at == Some(rev) {
+            self.follow_cursor(now);
+            return;
+        }
+        self.read_at = Some(rev);
+        let rows = model.rows();
+        self.at = self.at.min(rows.len().saturating_sub(1));
+        let path = model.path();
+        TYPING.store(model.query().is_some(), Ordering::Relaxed);
+        let note = model.note();
+        if note != self.note {
+            self.note = note;
+            self.content += 1;
+        }
+        self.follow(path, List { rows, at: self.at }, now);
     }
 
     fn count_frame(&mut self, now: Instant) {
@@ -511,6 +670,7 @@ impl ModMenu {
             self.knobs.clear();
             self.path = path;
             self.list = list;
+            self.content += 1;
             return;
         }
         if list.at != self.list.at {
@@ -537,7 +697,29 @@ impl ModMenu {
         if self.slide.as_ref().is_some_and(|s| now.saturating_duration_since(s.3) >= SLIDE) {
             self.slide = None;
         }
+        if list.rows != self.list.rows {
+            self.content += 1;
+        }
         self.list = list;
+    }
+
+    /// [`ModMenu::follow`] for the picked line only (the page unchanged).
+    fn follow_cursor(&mut self, now: Instant) {
+        let n = self.list.rows.len();
+        self.at = self.at.min(n.saturating_sub(1));
+        if self.at != self.list.at {
+            self.bar.go(self.at as f32, GLIDE, Ease::Out, now);
+            self.list.at = self.at;
+            let first = first_shown(self.at, n, paint::SHOWN, self.first);
+            if first != self.first {
+                self.first = first;
+                self.scroll.go(first as f32, SCROLL, Ease::Out, now);
+            }
+        }
+        self.knobs.retain(|(_, tw)| tw.moving(now));
+        if self.slide.as_ref().is_some_and(|s| now.saturating_duration_since(s.3) >= SLIDE) {
+            self.slide = None;
+        }
     }
 
     /// New notices into free slots; old ones out.
@@ -566,18 +748,22 @@ impl ModMenu {
         if self.painter.as_ref().is_some_and(|p| p.lay.rs == scale) {
             return;
         }
-        if let Some((s, rx)) = &self.making
-            && *s == scale
-        {
+        // One made at a time: one for another scale (the window was being sized) is waited for,
+        // then let go.
+        if let Some((s, rx)) = &self.making {
+            let s = *s;
             match rx.try_recv() {
-                Ok(p) => {
+                Ok(p) if s == scale => {
                     self.making = None;
                     self.install(host, p);
                 }
+                Ok(_) => self.making = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.making = None;
-                    self.install(host, Painter::new(scale, crate::modmenu_api::theme()));
+                    if s == scale {
+                        self.install(host, Painter::new(scale, crate::modmenu_api::theme()));
+                    }
                 }
             }
             return;
@@ -596,7 +782,10 @@ impl ModMenu {
     fn install(&mut self, host: &Host, p: Painter) {
         let t0 = Instant::now();
         let blend = crate::modmenu_api::flag("MOD_MENU_BLEND").as_deref() != Some("0");
-        std::mem::forget(self.gpu.take());
+        // The former scale's drawing may still be read by the card: let go some frames later.
+        if let Some(old) = self.gpu.take() {
+            self.retired.push((old, RETIRE_FRAMES));
+        }
         self.gpu = gpu::Gpu::new(host, p.lay.sheet, blend);
         self.failed = self.gpu.is_none();
         tracing::info!(
@@ -620,6 +809,10 @@ impl ModMenu {
             return;
         }
         let now = Instant::now();
+        for r in &mut self.retired {
+            r.1 = r.1.saturating_sub(1);
+        }
+        self.retired.retain(|r| r.1 > 0);
         // Made ahead, from the first frames (the loading screens), not at the first opening.
         self.prepare(host, (height / 540).max(1) as i32);
         let open = self.open.at(now);
@@ -646,13 +839,12 @@ impl ModMenu {
             let lw = lay.list().w as f32;
             let knobs: Vec<i32> = self.knobs.iter().map(|(_, tw)| (tw.at(now) * 100.0) as i32).collect();
             let key = Painted {
-                path: self.path.clone(),
-                list: self.list.clone(),
+                content: self.content,
+                at: self.list.at,
                 bar: (self.bar.at(now) * 100.0).round() as i32,
                 scroll: (self.scroll.at(now) * 100.0).round() as i32,
                 slide: slide_t.map_or(1000, |t| (t * 1000.0) as i32),
                 knobs,
-                note: self.note.clone(),
                 theme,
             };
             if self.painted.as_ref() != Some(&key) {
@@ -720,18 +912,46 @@ impl ModMenu {
         }
     }
 
-    /// The drawing's cost, in the log every 10 s while it repaints.
+    /// A repaint's cost.
     fn account(&mut self, took: Duration, now: Instant) {
         let c = &mut self.cost;
         c.n += 1;
         c.total += took;
         c.max = c.max.max(took);
-        let since = *c.since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= Duration::from_secs(10) {
-            tracing::info!(repaints = c.n, mean_us = (c.total / c.n.max(1)).as_micros() as u64, max_us = c.max.as_micros() as u64, "mod menu: drawing cost (repaint + upload)");
-            *c = Cost { since: Some(now), ..Cost::default() };
-        }
+        c.since.get_or_insert(now);
     }
+
+    /// The costs in the log every 10 s while the menu is shown or repaints: the repaints
+    /// (drawing + upload) and the frames' own work (keys, the page read from the model).
+    fn log_cost(&mut self, now: Instant) {
+        let c = &mut self.cost;
+        let since = *c.since.get_or_insert(now);
+        if now.saturating_duration_since(since) < Duration::from_secs(10) {
+            return;
+        }
+        if c.n > 0 || c.frames > 0 {
+            tracing::info!(
+                repaints = c.n,
+                mean_us = (c.total / c.n.max(1)).as_micros() as u64,
+                max_us = c.max.as_micros() as u64,
+                frames = c.frames,
+                frame_mean_us = (c.frame_total / c.frames.max(1)).as_micros() as u64,
+                frame_max_us = c.frame_max.as_micros() as u64,
+                "mod menu: drawing cost (repaint + upload; frame: keys + page)"
+            );
+        }
+        *c = Cost { since: Some(now), ..Cost::default() };
+    }
+}
+
+/// Frames a former drawing is kept before it is let go (more than the frames the card can be
+/// behind).
+const RETIRE_FRAMES: u32 = 8;
+
+/// What F2 does: whether the menu is shown after it. `shown`: it is shown now; `was_clean`:
+/// clean recording was on (F2 ends it and always shows the menu).
+fn toggled(shown: bool, was_clean: bool) -> bool {
+    was_clean || !shown
 }
 
 fn painter_has_lights(p: &Painter) -> bool {
@@ -751,6 +971,8 @@ mod tests {
         assert_eq!(keys_named("Text:Ad_m"), vec![Key::Char('a'), Key::Char('d'), Key::Char(' '), Key::Char('m')]);
         assert_eq!(keys_named("Nope"), Vec::<Key>::new());
         assert_eq!(keys_named("Esc"), vec![Key::Esc]);
+        assert_eq!(keys_named("Hold:400"), vec![Key::Hold(400)]);
+        assert_eq!(keys_named("F1"), vec![Key::Settings]);
     }
 
     #[test]
@@ -762,6 +984,117 @@ mod tests {
         assert!(t.shown(born + TOAST_IN + TOAST_LIFE + TOAST_OUT / 2) < 1.0);
         assert!(!t.gone(born + TOAST_IN + TOAST_LIFE));
         assert!(t.gone(born + TOAST_IN + TOAST_LIFE + TOAST_OUT + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn f2_ends_clean_recording_and_shows_the_menu() {
+        assert!(toggled(false, false), "hidden: F2 shows it");
+        assert!(!toggled(true, false), "shown: F2 hides it");
+        assert!(toggled(false, true), "clean recording (hidden): F2 shows it at once");
+        assert!(toggled(true, true));
+    }
+
+    #[test]
+    fn a_menu_closed_with_a_key_held_keeps_it_from_the_game() {
+        let mut m = ModMenu::new();
+        let now = Instant::now();
+        // Nothing held (a key from the REPL): closed at once.
+        HELD.store(0, Ordering::Relaxed);
+        MOD_MENU_OPEN.store(true, Ordering::Relaxed);
+        m.close(now);
+        assert!(!MOD_MENU_OPEN.load(Ordering::Relaxed) && m.closing.is_none());
+        // Esc still held: the game's input stays blocked until it is let go.
+        HELD.store(1 << 7, Ordering::Relaxed);
+        MOD_MENU_OPEN.store(true, Ordering::Relaxed);
+        m.close(now);
+        assert!(MOD_MENU_OPEN.load(Ordering::Relaxed) && m.closing.is_some());
+        m.release_held(now + Duration::from_millis(100));
+        assert!(MOD_MENU_OPEN.load(Ordering::Relaxed), "still held");
+        // Another key pressed meanwhile does not keep it.
+        HELD.store(1 << 2, Ordering::Relaxed);
+        m.release_held(now + Duration::from_millis(150));
+        assert!(!MOD_MENU_OPEN.load(Ordering::Relaxed) && m.closing.is_none());
+        // Held for ever (a stuck key): let go after a while.
+        HELD.store(1 << 16 << 13, Ordering::Relaxed);
+        MOD_MENU_OPEN.store(true, Ordering::Relaxed);
+        m.close(now);
+        m.release_held(now + HOLD_MAX);
+        assert!(!MOD_MENU_OPEN.load(Ordering::Relaxed));
+        HELD.store(0, Ordering::Relaxed);
+    }
+
+    /// A model of `n` lines that counts its reads.
+    struct Lines {
+        n: usize,
+        rev: u64,
+        reads: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl crate::modmenu_api::Model for Lines {
+        fn page(&self) -> String {
+            "Modèles".into()
+        }
+        fn rows(&self) -> Vec<crate::modmenu_api::Row> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            (0..self.n).map(|i| crate::modmenu_api::Row::new(format!("Modèle {i:03}"), "").hint("Entrée le fait apparaître")).collect()
+        }
+        fn activate(&mut self, _i: usize) {}
+        fn back(&mut self) -> bool {
+            false
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn revision(&self) -> u64 {
+            self.rev
+        }
+    }
+
+    #[test]
+    fn the_page_is_read_again_only_when_it_changed() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut model = Lines { n: 340, rev: 1, reads: reads.clone() };
+        let mut m = ModMenu::new();
+        let now = Instant::now();
+        m.refresh(&model, now);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let content = m.content;
+        // The same revision: not read, the picked line still followed.
+        m.at = 25;
+        m.refresh(&model, now);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!((m.list.at, m.content), (25, content));
+        assert!(m.bar.moving(now + Duration::from_millis(10)));
+        // A new revision with the same lines: read, but nothing to repaint.
+        model.rev = 2;
+        m.refresh(&model, now);
+        assert_eq!((reads.load(Ordering::Relaxed), m.content), (2, content));
+        // Other lines: repainted.
+        model.n = 12;
+        model.rev = 3;
+        m.refresh(&model, now);
+        assert!(m.content > content);
+        assert_eq!(m.list.at, 11, "the picked line kept on the page");
+        // A model without revisions is read every frame.
+        model.rev = ALWAYS;
+        m.refresh(&model, now);
+        m.refresh(&model, now);
+        assert_eq!(reads.load(Ordering::Relaxed), 5);
+        // What a frame costs on a page of 340 lines, read every frame or by revision.
+        model.n = 340;
+        let t = Instant::now();
+        for _ in 0..200 {
+            m.refresh(&model, now);
+        }
+        let every = t.elapsed() / 200;
+        model.rev = 4;
+        let t = Instant::now();
+        for _ in 0..200 {
+            m.refresh(&model, now);
+        }
+        let cached = t.elapsed() / 200;
+        eprintln!("a frame on 340 lines: read every frame {every:?}, by revision {cached:?}");
+        assert!(cached < every);
     }
 
     #[test]

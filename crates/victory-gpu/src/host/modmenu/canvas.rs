@@ -105,6 +105,9 @@ impl Canvas {
     /// Clears `r` to transparent.
     pub(crate) fn clear(&mut self, r: Rect) {
         let r = r.and(&Rect::new(0, 0, self.w, self.h));
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
         for y in r.y..r.bottom() {
             let at = (y * self.w + r.x) as usize;
             self.px[at..at + r.w as usize].fill(0);
@@ -120,6 +123,9 @@ impl Canvas {
 
     pub(crate) fn fill(&mut self, r: Rect, c: Rgba) {
         let r = r.and(&self.clip);
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
         let s = c.pm();
         for y in r.y..r.bottom() {
             let at = (y * self.w + r.x) as usize;
@@ -137,7 +143,7 @@ impl Canvas {
     /// A rectangle whose colour goes from `a` (left) to `b` (right).
     pub(crate) fn gradient(&mut self, r: Rect, a: Rgba, b: Rgba) {
         let cl = r.and(&self.clip);
-        if cl.w == 0 {
+        if cl.w <= 0 || cl.h <= 0 {
             return;
         }
         let cols: Vec<u32> = (cl.x..cl.right()).map(|x| a.mix(b, (x - r.x) as f32 / (r.w.max(2) - 1) as f32).pm()).collect();
@@ -313,6 +319,17 @@ mod tests {
         assert_eq!(a, 255);
         // Over transparent: the colour itself.
         assert_eq!(over(0, half_blue), half_blue);
+    }
+
+    #[test]
+    fn shapes_off_the_canvas_draw_nothing() {
+        let mut c = Canvas::new(40, 20);
+        for r in [Rect::new(60, 19, 10, 5), Rect::new(-30, 0, 10, 5), Rect::new(0, 25, 10, 5), Rect::new(5, 5, 0, 0)] {
+            c.fill(r, Rgba::rgb(255, 255, 255));
+            c.clear(r);
+            c.gradient(r, Rgba::rgb(255, 0, 0), Rgba::rgb(0, 0, 255));
+        }
+        assert!(c.px.iter().all(|&p| p == 0));
     }
 
     #[test]

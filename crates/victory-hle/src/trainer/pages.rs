@@ -100,7 +100,7 @@ impl Trainer {
     }
 
     fn spawner_items(&self) -> Vec<Item> {
-        let can = known(crate::script_hook::ASYNC_VEHICLE);
+        let can = can_make(crate::script_hook::ASYNC_VEHICLE);
         let mut v = vec![
             link("Chercher un véhicule", Page::VehicleSearch).hint("Tapez une partie du nom (Tab : chercher partout)"),
             local_switch("Monter dedans", &SPAWN_INTO, |on| if on { "Vous monterez dans le véhicule apparu".into() } else { "Le véhicule apparaîtra devant vous".into() })
@@ -109,8 +109,9 @@ impl Trainer {
         let list = vehicles();
         v.push(if can {
             Item::new("Au hasard", "", &[], move |t| {
-                let pick = &list[(now_ms_pub() as usize).wrapping_mul(7919) % list.len()];
-                spawn(&t.state, pick.name.clone(), pick.key);
+                if let Some(pick) = list.get((now_ms_pub() as usize).wrapping_mul(7919) % list.len().max(1)) {
+                    spawn(&t.state, pick.name.clone(), pick.key);
+                }
             })
             .hint("Un véhicule nommé pris au hasard")
         } else {
@@ -128,7 +129,7 @@ impl Trainer {
     }
 
     fn game_models(&self) -> Vec<Item> {
-        let can = known(crate::script_hook::ASYNC_VEHICLE);
+        let can = can_make(crate::script_hook::ASYNC_VEHICLE);
         let models = self.state.lock().unwrap_or_else(|e| e.into_inner()).models.clone();
         if models.is_empty() {
             return vec![if can {
@@ -399,7 +400,9 @@ fn vehicle_items() -> Vec<Item> {
         on_vehicle("Plein d'essence ou de batterie", &[VEHICLE_REFUEL], |v| unsafe {
             call(VEHICLE_REFUEL, &[v[0], v[1], f(1.0)]);
             "Plein fait"
-        }),
+        })
+        .hint("Native sans nom dans la NativeDB : son rôle vient d'autres trainers")
+        .badge(Badge::Exp),
         on_vehicle("Boost", &[SET_VEHICLE_FORWARD_SPEED, GET_ENTITY_SPEED], |v| unsafe {
             let speed = f32::from_bits(call(GET_ENTITY_SPEED, &[v[0], v[1]]).unwrap_or_default()[0] as u32);
             let to = if speed.is_finite() { (speed + 20.0).min(70.0) } else { 30.0 };
@@ -476,8 +479,29 @@ fn vehicle_items() -> Vec<Item> {
     ]
 }
 
+/// A creating native can be used: known, and in the build whose collector's handle function
+/// keeps what it makes (`script_hook::pin_object`).
+fn can_make(hash: u64) -> bool {
+    known(hash) && crate::script_hook::known_build()
+}
+
+/// Creations asked for and not made yet (they wait for a script of the right type space,
+/// during loading screens for instance): a few at most.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+const QUEUED_MAX: usize = 6;
+
+/// A place in the creations' queue, if there is one (else a notice).
+fn queue_creation(state: &St) -> bool {
+    if QUEUED.fetch_add(1, Ordering::Relaxed) >= QUEUED_MAX {
+        QUEUED.fetch_sub(1, Ordering::Relaxed);
+        warn(state, "Des créations attendent déjà : patientez");
+        return false;
+    }
+    true
+}
+
 fn family_items(family: usize) -> Vec<Item> {
-    let can = known(crate::script_hook::ASYNC_VEHICLE);
+    let can = can_make(crate::script_hook::ASYNC_VEHICLE);
     vehicles()
         .iter()
         .filter(|e| e.family == family)
@@ -755,7 +779,7 @@ fn ped_items() -> Vec<Item> {
             note(s, "L'autre personnage est là");
         }),
     ];
-    let can = known(crate::script_hook::ASYNC_PED);
+    let can = can_make(crate::script_hook::ASYNC_PED);
     let make = |label: String, key: Option<u64>| -> Item {
         if !can {
             return soon(label);
@@ -882,7 +906,16 @@ fn settings_items() -> Vec<Item> {
         api::THEME_AUTO => 0,
         t => usize::from(t) + 1,
     };
-    let path = api::settings_file().map(|p| p.display().to_string()).unwrap_or_else(|| "aucun dossier".into());
+    // Not the folder itself: it holds the user's name, and the menu is seen in pictures.
+    let path = if api::settings_file().is_none() {
+        "aucun dossier".to_string()
+    } else if std::env::var_os("FATALITY_HOME").is_some_and(|v| !v.is_empty()) {
+        "modmenu.ini dans le dossier FATALITY_HOME".to_string()
+    } else if std::env::var_os("VICTORY_HOME").is_some_and(|v| !v.is_empty()) {
+        "modmenu.ini dans le dossier VICTORY_HOME".to_string()
+    } else {
+        "%LOCALAPPDATA%\\Fatality\\modmenu.ini".to_string()
+    };
     vec![
         local_choice("Thème", at, names, |i| {
             let (value, name) = if i == 0 { (api::THEME_AUTO, "auto".to_string()) } else { ((i - 1) as u8, api::THEMES[i - 1].to_string()) };
@@ -914,7 +947,7 @@ fn misc_items() -> Vec<Item> {
 
 /// The entities a "nearby" native lists for the player's ped: it writes the pointer of an
 /// array object (count +8, element size +0x10, 16-byte entity references from +0x28), a layout
-/// of build 1.0.2.1.
+/// of build 1.0.2.1 (read behind the guard, and only in that build).
 ///
 /// # Safety
 /// On a script thread between natives.
@@ -928,24 +961,26 @@ unsafe fn nearby(hash: u64, extra: &[u64]) -> Vec<[u64; 2]> {
         return Vec::new();
     }
     let arr = out[0] as usize;
-    if !(0x10000..0x7fff_ffff_0000).contains(&arr) || !arr.is_multiple_of(8) {
+    if !crate::script_hook::readable(arr) || !crate::script_hook::known_build() {
         return Vec::new();
     }
-    // SAFETY: the array object the native just made.
-    unsafe {
-        let count = ((arr + 8) as *const u32).read() as usize;
-        let size = ((arr + 0x10) as *const u32).read() as usize;
-        if size != 16 || count > 64 {
-            return Vec::new();
-        }
-        (0..count)
-            .map(|k| {
-                let e = (arr + 0x28 + k * 16) as *const u64;
-                [e.read(), e.add(1).read()]
-            })
-            .filter(|e| !is_none(*e) && *e != p)
-            .collect()
+    // SAFETY: the array object the native just made, read behind the guard.
+    let (count, size) = unsafe { (crate::script_hook::peek_u32(arr + 8), crate::script_hook::peek_u32(arr + 0x10)) };
+    let (Some(count), Some(16)) = (count, size) else { return Vec::new() };
+    let count = count as usize;
+    if count > 64 {
+        return Vec::new();
     }
+    let mut bytes = vec![0u8; count * 16];
+    // SAFETY: as above.
+    if !unsafe { crate::script_hook::read_guarded(arr + 0x28, &mut bytes) } {
+        return Vec::new();
+    }
+    bytes
+        .chunks_exact(16)
+        .map(|c| [u64::from_le_bytes(c[..8].try_into().unwrap_or_default()), u64::from_le_bytes(c[8..].try_into().unwrap_or_default())])
+        .filter(|e| !is_none(*e) && *e != p)
+        .collect()
 }
 
 /// The closest of `list` to the player within `radius` m.
@@ -1086,9 +1121,13 @@ fn spawn(state: &St, label: String, key: u64) {
     if super::hooked().is_none() {
         return;
     }
+    if !queue_creation(state) {
+        return;
+    }
     tell(state, format!("{label} : en route…"), Tone::Info);
     let s = state.clone();
     crate::script_hook::run_in_space(crate::script_hook::VEHICLE_SPACE_ANY, move || {
+        QUEUED.fetch_sub(1, Ordering::Relaxed);
         // SAFETY: on a script thread between natives, in a script whose type space has the
         // vehicle task type.
         unsafe {
@@ -1136,8 +1175,12 @@ fn spawn_ped(state: &St, label: String, key: Option<u64>) {
     if super::hooked().is_none() {
         return;
     }
+    if !queue_creation(state) {
+        return;
+    }
     let s = state.clone();
     crate::script_hook::run_in_space(crate::script_hook::PED_SPACE_ANY, move || {
+        QUEUED.fetch_sub(1, Ordering::Relaxed);
         // SAFETY: on a script thread between natives, in a script whose type space has the ped
         // task type.
         unsafe {
@@ -1170,21 +1213,26 @@ const IS_THIS_MODEL_A_BOAT: u64 = 0xa48bc4ea86630383;
 /// 0xA922F18; entries at offsets from the heap base at RVA 0xAB83EC0, key at +0x28), trains left
 /// out, boats marked. On a script thread (the model natives).
 fn read_models() -> Vec<(u64, bool)> {
+    use crate::script_hook::{peek_u32, peek_u64, read_guarded};
     let Some(nat) = super::hooked() else { return Vec::new() };
+    if !crate::script_hook::known_build() {
+        return Vec::new();
+    }
     let mut keys = std::collections::BTreeSet::new();
-    // SAFETY: the title's globals and vehicle table, read as the title reads them.
+    // SAFETY: the title's globals and vehicle table, read as the title reads them, behind the
+    // guard (a place not mapped ends the reading, not the game).
     unsafe {
-        let t = ((nat.base + 0xA922F18) as *const usize).read();
-        if t == 0 {
+        let Some(t) = peek_u64(nat.base + 0xA922F18).map(|t| t as usize).filter(|&t| t != 0) else { return Vec::new() };
+        let (Some(count), Some(offs), Some(heap)) = (peek_u32(t + 0x14), peek_u64(t + 0x18), peek_u64(nat.base + 0xAB83EC0)) else { return Vec::new() };
+        let mut offsets = vec![0u8; (count as usize).min(20000) * 4];
+        if !read_guarded(offs as usize, &mut offsets) {
             return Vec::new();
         }
-        let count = ((t + 0x14) as *const u32).read() as usize;
-        let offs = ((t + 0x18) as *const usize).read();
-        let heap = ((nat.base + 0xAB83EC0) as *const usize).read();
-        for k in 0..count.min(20000) {
-            let off = ((offs + k * 4) as *const u32).read() as usize;
-            if off != 0 {
-                keys.insert(((heap + off + 0x28) as *const u64).read());
+        for off in offsets.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize) {
+            if off != 0
+                && let Some(key) = peek_u64(heap as usize + off + 0x28)
+            {
+                keys.insert(key);
             }
         }
         keys.into_iter()
@@ -1489,9 +1537,14 @@ unsafe fn pending(state: &St, now: u64) {
 
 fn keys_down() -> (f32, f32, f32, bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    let menu = api::MOD_MENU_OPEN.load(Ordering::Relaxed);
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    // Keys typed in another window (or in a menu of ours) do not move the player.
+    let ours = process == std::process::id() && !api::MOD_MENU_OPEN.load(Ordering::Relaxed) && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
     // SAFETY: plain queries.
-    let down = |vk: u8| !menu && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+    let down = |vk: u8| ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
     let fwd = f32::from(i8::from(down(b'W') || down(b'Z'))) - f32::from(i8::from(down(b'S')));
     let side = f32::from(i8::from(down(b'D'))) - f32::from(i8::from(down(b'A') || down(b'Q')));
     let up = f32::from(i8::from(down(0x20))) - f32::from(i8::from(down(0x11)));

@@ -26,12 +26,16 @@ sont gardées telles quelles.
   (CC BY 4.0) d'où viennent les hachages et les arguments des natives utilisées par le jeu
   libre.
 - Le menu F2 (version 2) reprend le trainer de Fatality-Neo (notre code) et, crédités dans
-  `crates/victory-hle/src/trainer.rs` : **modpapi/scripthook-vi** (NativeDB et noms des
-  véhicules et des kits, CC BY 4.0), **edupode/Xbox-game-trainer** (GPL-3.0, « Xbox Game
+  `crates/victory-hle/src/trainer.rs` : **modpapi/scripthook-vi** (GPL-3.0-or-later ; sa
+  NativeDB et ses noms des véhicules et des kits, CC BY 4.0, sont ce qui est repris),
+  **edupode/Xbox-game-trainer** (GPL-3.0, « Xbox Game
   Trainer by edupode » : gardes du corps, lieux), **RomanFama592/victory-probe-mod** (GPL-3.0 :
   lieux), **viper-community/viper** et **tsuremen2/MandyMenu** (GPL-3.0 : clés des
   personnages), **yrndeen/ghst-trainer** et **Keel62155/VIctoryTrainer** (GPL-3.0 : usage de
-  natives), **0x000NULL/vicehook** (MIT : noms des météos, super saut, balles explosives).
+  natives), **0x000NULL/vicehook** (MIT : noms des météos, super saut, balles explosives ;
+  des valeurs et des noms, pas de code ; licence ci-dessous) et
+  **[oakboat/gta6master](https://github.com/oakboat/gta6master)** (MIT : le rôle de la
+  native sans nom du plein d'essence, un fait, pas de code).
 - **[dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker)**,
   **[NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline)** et
   **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** : DLSS,
@@ -39,6 +43,35 @@ sont gardées telles quelles.
 
 Le détail de ce qui a été repris, avec les commits d'origine, est dans
 [docs/fatality.md](docs/fatality.md) et [docs/neo-changes.md](docs/neo-changes.md).
+
+### Licence de 0x000NULL/vicehook
+
+Le menu F2 reprend des valeurs et des noms de ViceHook (noms des météos, chiffres du super
+saut, réglage des balles explosives), pas son code. Sa licence :
+
+```text
+MIT License
+
+Copyright (c) 2026 Ethan Aldrich
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Auteurs du code
 

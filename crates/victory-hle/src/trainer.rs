@@ -17,8 +17,10 @@
 //! credited where it is used:
 //! - modpapi/scripthook-vi (GPL-3.0-or-later; NativeDB and name tables CC BY 4.0): native
 //!   arguments (weather form, collections, vehicle natives), vehicle and loadout names;
-//! - 0x000NULL/vicehook (MIT): weather names, super jump, explosive bullets / one-shot kills,
+//! - 0x000NULL/vicehook (MIT, Copyright (c) 2026 Ethan Aldrich; licence text in CREDITS.md):
+//!   values and names, no code: weather names, super jump, explosive bullets / one-shot kills,
 //!   never wanted, densities, world toggles;
+//! - oakboat/gta6master (MIT): the role of the unnamed fuel native;
 //! - viper-community/viper and tsuremen2/MandyMenu (GPL-3.0-or-later): story character keys;
 //! - edupode/Xbox-game-trainer (GPL-3.0-or-later; "Xbox Game Trainer by edupode —
 //!   https://github.com/edupode/Xbox-game-trainer"): bodyguards (collection + group), places;
@@ -33,7 +35,7 @@ mod vehicle_names;
 pub use natives as n;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_gpu::modmenu_api::{self as api, Kind, Model, Row, Tone, set_model};
@@ -128,13 +130,24 @@ impl Page {
 /// A line of the menu by where it is: its page and its label.
 type Spot = (Page, String);
 
+/// A spot as a key of the settings file: `<page>|<label>`, the label's `%`, `=` and line
+/// breaks written `%25`, `%3D`, `%0A`, `%0D` (a key keeps none of them).
 fn spot_key((page, label): &Spot) -> String {
-    format!("{}|{}", page.id(), label.replace('=', "-"))
+    format!("{}|{}", page.id(), label.replace('%', "%25").replace('=', "%3D").replace('\n', "%0A").replace('\r', "%0D"))
 }
 
 fn spot_from(key: &str) -> Option<Spot> {
     let (page, label) = key.split_once('|')?;
-    Some((Page::from_id(page)?, label.to_owned()))
+    let label = label.replace("%0D", "\r").replace("%0A", "\n").replace("%3D", "=").replace("%25", "%");
+    Some((Page::from_id(page)?, label))
+}
+
+/// Bumped when what the pages show changes by an action, a notice or a job's end (the menu then
+/// reads the page again; see [`Trainer::revision`]).
+static REV: AtomicU64 = AtomicU64::new(1);
+
+fn changed() {
+    REV.fetch_add(1, Ordering::Relaxed);
 }
 
 /// What a notice says and how it looks.
@@ -143,6 +156,7 @@ fn tell(state: &St, text: impl Into<String>, tone: Tone) {
     tracing::info!(note = %text, "trainer");
     api::toast(text.clone(), tone);
     state.lock().unwrap_or_else(|e| e.into_inner()).note = text;
+    changed();
 }
 
 /// Something done.
@@ -232,6 +246,10 @@ pub(crate) unsafe fn teleport(x: f32, y: f32, z: f32) {
 /// # Safety
 /// On a script thread between natives.
 unsafe fn put(x: f32, y: f32, z: f32) {
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        tracing::warn!(x, y, z, "trainer: a place that is not a number; not gone to");
+        return;
+    }
     // SAFETY: as the caller promises.
     unsafe {
         let who = vehicle().unwrap_or_else(|| ped());
@@ -401,6 +419,9 @@ fn switch(label: &str, flag: &'static AtomicBool, needs: &[u64], apply: unsafe f
 /// The next place of a choice of `len` values: Enter (`wrap`) goes round, Left and Right stop
 /// at the ends.
 fn next_choice(at: usize, len: usize, d: i32, wrap: bool) -> usize {
+    if len == 0 {
+        return at;
+    }
     let to = at as i32 + d;
     if wrap { to.rem_euclid(len as i32) as usize } else { to.clamp(0, len as i32 - 1) as usize }
 }
@@ -507,8 +528,10 @@ fn vehicle_label(key: u64, n: usize) -> String {
 static BOOKMARKS: Mutex<Vec<(String, f32, f32, f32)>> = Mutex::new(Vec::new());
 
 fn load_bookmarks() {
-    let s = api::settings().lock().unwrap_or_else(|e| e.into_inner());
-    let mut list: Vec<(u32, (String, f32, f32, f32))> = s
+    // The settings are let go before the bookmarks are taken (saving takes them the other way).
+    let mut list: Vec<(u32, (String, f32, f32, f32))> = api::settings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .with_prefix("bookmark.")
         .filter_map(|(k, v)| {
             let n = k.parse::<u32>().ok()?;
@@ -522,9 +545,8 @@ fn load_bookmarks() {
 fn parse_bookmark(v: &str) -> Option<(String, f32, f32, f32)> {
     let mut parts = v.split(';').map(str::trim);
     let name = parts.next()?.to_owned();
-    let x = parts.next()?.parse().ok()?;
-    let y = parts.next()?.parse().ok()?;
-    let z = parts.next()?.parse().ok()?;
+    let mut num = || parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite());
+    let (x, y, z) = (num()?, num()?, num()?);
     (!name.is_empty()).then_some((name, x, y, z))
 }
 
@@ -631,7 +653,8 @@ impl Trainer {
         match self.page {
             Page::Search | Page::VehicleSearch => i.checked_sub(1).and_then(|k| self.found.get(k).cloned()),
             Page::Favourites => self.favs.get(i).cloned(),
-            Page::Hotkeys => None,
+            // Its lines are numbered as the game's table is read: not kept between games.
+            Page::Hotkeys | Page::GameModels => None,
             page => {
                 let rows = self.items(page);
                 let row = &rows.get(i)?.row;
@@ -656,7 +679,7 @@ impl Trainer {
                 }
             }
         }
-        hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| api::fold(&a.1.1).cmp(&api::fold(&b.1.1))));
+        hits.sort_by_cached_key(|h| (h.0, api::fold(&h.1.1)));
         if q.is_empty() && self.page == Page::Search {
             hits.clear();
         }
@@ -677,6 +700,30 @@ impl Trainer {
                 row
             })
             .collect()
+    }
+
+    /// Favourites and hotkeys whose page or line is gone (a page renamed, a vehicle renamed)
+    /// are taken out of the settings file.
+    fn forget_lost_lines(&mut self) {
+        let mut labels: HashMap<Page, Vec<String>> = HashMap::new();
+        let mut there = |(page, label): &Spot| labels.entry(*page).or_insert_with(|| self.items_of(*page).into_iter().map(|it| it.row.label).collect()).contains(label);
+        let keys: Vec<(String, Option<Spot>)> = {
+            let s = api::settings().lock().unwrap_or_else(|e| e.into_inner());
+            s.with_prefix("fav.").map(|(k, _)| (format!("fav.{k}"), spot_from(k))).chain(s.with_prefix("hotkey.").map(|(k, v)| (format!("hotkey.{k}"), spot_from(v)))).collect()
+        };
+        let mut keep = |s: &Spot| s.0 != Page::GameModels && there(s);
+        let lost: Vec<String> = keys.into_iter().filter(|(_, spot)| !spot.as_ref().is_some_and(&mut keep)).map(|(k, _)| k).collect();
+        if lost.is_empty() {
+            return;
+        }
+        let favs: Vec<Spot> = self.favs.iter().filter(|s| keep(s)).cloned().collect();
+        let hotkeys: HashMap<u8, Spot> = self.hotkeys.iter().filter(|(_, s)| keep(s)).map(|(k, s)| (*k, s.clone())).collect();
+        tracing::info!(lost = lost.len(), "trainer: favourites and hotkeys of lines that are gone taken out");
+        for k in &lost {
+            api::save_setting(k, None);
+        }
+        self.favs = favs;
+        self.hotkeys = hotkeys;
     }
 
     fn run_spot(&mut self, spot: &Spot) -> bool {
@@ -752,6 +799,7 @@ impl Model for Trainer {
     }
 
     fn activate(&mut self, i: usize) {
+        changed();
         match self.page {
             Page::Search | Page::VehicleSearch | Page::Favourites => {
                 if let Some(spot) = self.spot(i) {
@@ -780,6 +828,7 @@ impl Model for Trainer {
     }
 
     fn adjust(&mut self, i: usize, step: i32) {
+        changed();
         let spot = match self.page {
             Page::Search | Page::VehicleSearch | Page::Favourites => self.spot(i),
             Page::Hotkeys => None,
@@ -801,6 +850,7 @@ impl Model for Trainer {
     }
 
     fn back(&mut self) -> bool {
+        changed();
         match self.stack.pop() {
             Some((page, at)) => {
                 self.page = page;
@@ -819,11 +869,20 @@ impl Model for Trainer {
         self.cursor.take()
     }
 
+    /// [`REV`], and a new one every 250 ms: the pages also show values read from the game and
+    /// switches the ticks change.
+    fn revision(&self) -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let quarter = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 / 250;
+        (REV.load(Ordering::Relaxed) << 24) | (quarter & 0xff_ffff)
+    }
+
     fn query(&self) -> Option<String> {
         matches!(self.page, Page::Search | Page::VehicleSearch).then(|| self.query.clone())
     }
 
     fn type_char(&mut self, c: char) {
+        changed();
         if self.query.chars().count() < 32 {
             self.query.push(c.to_ascii_lowercase());
             self.find();
@@ -832,6 +891,7 @@ impl Model for Trainer {
     }
 
     fn erase(&mut self) -> bool {
+        changed();
         if self.query.pop().is_none() {
             return false;
         }
@@ -841,6 +901,7 @@ impl Model for Trainer {
     }
 
     fn favourite(&mut self, i: usize) {
+        changed();
         let Some(spot) = self.spot(i) else { return };
         let key = format!("fav.{}", spot_key(&spot));
         if let Some(k) = self.favs.iter().position(|s| *s == spot) {
@@ -856,6 +917,7 @@ impl Model for Trainer {
 
     /// Tab: the search page; on it, a new search (the text typed is cleared).
     fn search(&mut self) {
+        changed();
         if self.page == Page::Search {
             self.query.clear();
             self.find();
@@ -866,6 +928,7 @@ impl Model for Trainer {
     }
 
     fn bind(&mut self, i: usize, key: u8) {
+        changed();
         let Some(spot) = self.spot(i) else {
             warn(&self.state, "Cette ligne ne peut pas avoir de touche rapide");
             return;
@@ -876,6 +939,7 @@ impl Model for Trainer {
     }
 
     fn hotkey(&mut self, key: u8) {
+        changed();
         let Some(spot) = self.hotkeys.get(&key).cloned() else { return };
         // A line that opens a page or types is not run with the menu closed.
         let (page, stack, cursor) = (self.page, self.stack.clone(), self.cursor);
@@ -895,7 +959,9 @@ pub fn start() {
     }
     load_bookmarks();
     let state = Arc::new(Mutex::new(State { note: "F2 ferme le menu · Tab cherche · F favori".into(), ..State::default() }));
-    set_model(Box::new(Trainer::new(state.clone())));
+    let mut trainer = Trainer::new(state.clone());
+    trainer.forget_lost_lines();
+    set_model(Box::new(trainer));
     set_tick(move || pages::tick(&state));
     update_tick();
 }
@@ -983,6 +1049,72 @@ mod tests {
         assert_eq!(spot_from("nowhere|x"), None);
         assert_eq!(parse_bookmark("Plage; -100.5;200;3"), Some(("Plage".into(), -100.5, 200.0, 3.0)));
         assert_eq!(parse_bookmark("Plage;1;2"), None);
+        assert_eq!(parse_bookmark("Plage; nan; inf; 0"), None, "not a place");
+        assert_eq!(parse_bookmark("Plage; 1; -inf; 0"), None);
+        // Labels with the settings file's own signs read back.
+        for label in ["A = B", "100 %", "a%3Db", "x\ny"] {
+            let spot = (Page::Misc, label.to_string());
+            let key = spot_key(&spot);
+            assert!(!key.contains(['=', '\n']), "{key}");
+            assert_eq!(spot_from(&key), Some(spot));
+        }
+        // Every line of every page, through the settings file.
+        let t = trainer();
+        for page in searched_pages() {
+            for it in t.items_of(page) {
+                let spot = (page, it.row.label);
+                let mut s = api::Settings::default();
+                s.set(&format!("fav.{}", spot_key(&spot)), Some("1".into()));
+                let again = api::Settings::parse(&s.text());
+                let back: Vec<_> = again.with_prefix("fav.").filter_map(|(k, _)| spot_from(k)).collect();
+                assert_eq!(back, vec![spot.clone()], "{spot:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn choices_of_nothing_stay_put() {
+        assert_eq!(next_choice(0, 0, 1, true), 0);
+        assert_eq!(next_choice(3, 0, -1, false), 3);
+    }
+
+    #[test]
+    fn the_revision_changes_with_actions_and_notices() {
+        let mut t = trainer();
+        t.go(Page::Player);
+        let r = t.revision();
+        t.back();
+        assert_ne!(t.revision(), r);
+        let r = t.revision();
+        tell(&t.state, "x", Tone::Info);
+        assert_ne!(t.revision(), r);
+        assert_ne!(t.revision(), api::ALWAYS);
+    }
+
+    /// What reading the biggest pages costs (once per change now, every frame before).
+    #[test]
+    fn the_cost_of_the_biggest_pages() {
+        let mut t = trainer();
+        t.go(Page::Search);
+        let at = std::time::Instant::now();
+        t.type_char('a');
+        let typed = at.elapsed();
+        let at = std::time::Instant::now();
+        let rows = t.rows();
+        let search = at.elapsed();
+        let big = (0..data::FAMILIES.len() as u8).max_by_key(|&f| t.items_of(Page::Family(f)).len()).unwrap_or(0);
+        t.page = Page::Family(big);
+        let at = std::time::Instant::now();
+        let family = t.rows();
+        let fam = at.elapsed();
+        eprintln!("search \"a\": typing {typed:?}, its page ({} lines) {search:?}; family of {} lines {fam:?}", rows.len(), family.len());
+    }
+
+    #[test]
+    fn game_models_get_no_favourite() {
+        let mut t = trainer();
+        t.page = Page::GameModels;
+        assert_eq!(t.spot(0), None);
     }
 
     #[test]
