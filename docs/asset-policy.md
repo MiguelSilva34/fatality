@@ -12,7 +12,9 @@ In any form (files, string literals, fixtures, snapshots, docs):
 * the executable or any part of it: data sections, strings, tables,
   resources, code beyond the signatures below;
 * anything derived from those: converted assets, decompiled or
-  disassembled code, shader dumps, extracted tables, screenshots.
+  disassembled code, shader dumps, extracted tables. (Screenshots of play
+  are the one kind of picture allowed, under the rules in "Screenshots"
+  below.)
 
 ## Allowed
 
@@ -34,14 +36,28 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
-## No pictures of the game (2026-11-29)
+## Screenshots (5 December 2026)
 
-For some hours on 29 November 2026 the README linked four screenshots of
-this build's own picture, kept as assets of a release outside this tree.
-They were taken down the same day and that release deleted: a picture of the
-game is the game's, whoever's program drew it. No picture of the game is
-shown or linked from this repository, and none is accepted in the tree, in
-issues or in pull requests.
+A screenshot is not a game file: it does not let anyone play, and nothing
+of the game can be rebuilt from it. It still shows the game's art, which
+belongs to the game's rightholders, whoever's program drew it. So
+screenshots are allowed only as a small illustration of what Fatality
+does, and only under these rules:
+
+* in `docs/media/`, as JPEG files of at most 256 KiB each (the policy
+  check enforces the folder, the format and the size);
+* taken by a contributor while playing with Fatality, from their own copy
+  of the game: never textures, models or other files taken out of the game;
+* shown only in this repository's documentation, without any commercial
+  use, with the credit line under the README's gallery;
+* a few of them, enough to show what works, not a collection of the game;
+* removed on request from the rightholder, with no discussion needed
+  ([COPYRIGHT_POLICY.md](../COPYRIGHT_POLICY.md)).
+
+History: on 29 November 2026 four screenshots linked from the README (kept
+as release assets outside this tree) were taken down and the rule read "no
+picture of the game". The project owner reversed that on 5 December 2026 to
+the rules above, so that the policy and the README say the same thing.
 
 ## Where data lives
 
@@ -55,8 +71,9 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 2. `cargo xtask policy` (run by the pre-commit hook; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
    type, be under 768 KiB, contain no binary data or known binary
-   signatures, and hold no long hex/base64 runs. Exceptions need an entry
-   with a reason in `xtask/src/policy.rs`.
+   signatures, and hold no long hex/base64 runs. The only pictures it
+   accepts are JPEG screenshots of at most 256 KiB in `docs/media/`.
+   Exceptions need an entry with a reason in `xtask/src/policy.rs`.
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables

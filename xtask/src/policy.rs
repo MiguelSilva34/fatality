@@ -146,11 +146,29 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Where the README's screenshots live (docs/asset-policy.md, "Screenshots").
+const PICTURE_DIR: &str = "docs/media/";
+/// The most one screenshot may weigh: a picture for the README, not an asset.
+const MAX_PICTURE_SIZE: usize = 256 * 1024;
+
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    // Screenshots for the README: JPEG only, in one folder, small.
+    if path.starts_with(PICTURE_DIR) && matches!(ext.as_deref(), Some("jpg" | "jpeg")) {
+        if !content.starts_with(b"\xFF\xD8\xFF") {
+            problems.push("not a JPEG picture".to_owned());
+        }
+        if content.len() > MAX_PICTURE_SIZE {
+            problems.push(format!(
+                "{} bytes exceeds the {MAX_PICTURE_SIZE}-byte limit for a screenshot",
+                content.len()
+            ));
+        }
+        return problems;
+    }
     let allowed = path == "bindings.ini"
         || ALLOWED_NAMES.contains(&name)
         || ext
@@ -264,6 +282,20 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn accepts_small_jpeg_screenshots_in_docs_media_only() {
+        let jpeg = |n: usize| {
+            let mut v = b"\xFF\xD8\xFF\xE0\0\x10JFIF\0".to_vec();
+            v.resize(n, 0);
+            v
+        };
+        assert!(check("docs/media/10-city.jpg", &jpeg(90 * 1024)).is_empty());
+        assert!(!check("docs/media/big.jpg", &jpeg(300 * 1024)).is_empty(), "too big");
+        assert!(!check("docs/media/x.jpg", b"DDS \x7c\0\0\0").is_empty(), "not a JPEG");
+        assert!(!check("docs/other/x.jpg", &jpeg(1024)).is_empty(), "elsewhere");
+        assert!(!check("docs/media/x.png", &jpeg(1024)).is_empty(), "JPEG only");
     }
 
     #[test]

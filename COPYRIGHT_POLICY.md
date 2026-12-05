@@ -5,8 +5,10 @@
 ## The project's rule
 
 Fatality respects the intellectual property of others. Nothing from any game (files, assets, code,
-text, sound, pictures) is accepted in the repository, its issues, its pull requests or its releases.
-The full rule, and how it is checked, is in [docs/asset-policy.md](docs/asset-policy.md). The
+text, sound) is accepted in the repository, its issues, its pull requests or its releases. The only
+exception is a few screenshots taken while playing, used in the README to show what Fatality does,
+without commercial use; they remain the property of the game's rightholders and are removed on
+request. The full rule, and how it is checked, is in [docs/asset-policy.md](docs/asset-policy.md). The
 project's own code is licensed under the GPL-3.0-or-later ([LICENSE](LICENSE)); its authors are
 credited in [CREDITS.md](CREDITS.md), and those notices must be kept.
 

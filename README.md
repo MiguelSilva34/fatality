@@ -141,6 +141,10 @@ front, and a key that closes the menu is kept from the game until it is let go.
 <p align="center"><sub>Downtown in free roam · Jason in the mangroves · Lucia, prison interview · the Keys from the air ·
 crossing the bay by boat · Jason and Brian on the boat · a bar at night · an iguana on a Leonida road</sub></p>
 
+<p align="center"><sub>Screenshots taken while playing with Fatality, to show what it does. Grand Theft Auto VI
+and its images © Rockstar Games / Take-Two Interactive; shown without commercial use and removed on
+request (<a href="COPYRIGHT_POLICY.md">copyright policy</a>).</sub></p>
+
 ## Status
 
 **The whole game world renders and the story is playable at 40+ FPS.** Measured on Windows 11,

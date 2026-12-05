@@ -26,9 +26,13 @@ Fatality is a fork of [VIctory-Neo](https://github.com/KyleS98/VIctory-Neo) and
 
 ## 2. What Fatality is not
 
-- **It contains no game.** No game file, asset, executable, code, text, sound or picture of any
-  game is stored in or distributed with the code. This rule is written down and checked
-  automatically before every commit ([docs/asset-policy.md](docs/asset-policy.md)).
+- **It contains no game.** No game file, asset, executable, code, text or sound of any game is
+  stored in or distributed with the code. This rule is written down and checked automatically
+  before every commit ([docs/asset-policy.md](docs/asset-policy.md)). The only pictures of a
+  game are a few screenshots taken while playing with Fatality, shown in the README to illustrate
+  what it does, under the conditions in [docs/asset-policy.md](docs/asset-policy.md)
+  ("Screenshots"). They remain the property of the game's rightholders and are removed on their
+  request.
 - **It does not provide game files** and does not explain how to obtain them. You must already
   have them.
 - **It contains no program code from Microsoft, Rockstar Games or Take-Two Interactive.** The
