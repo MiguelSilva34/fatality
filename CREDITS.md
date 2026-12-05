@@ -32,7 +32,8 @@ sont gardées telles quelles.
   d'ombre sans structures comptés occlus, plus de grille de points blancs dans l'ombre
   (`1c97379bf`, PR #3874) ; par dheerajc8073, l'air diffusé près de l'œil borné par la
   lumière vue dans cette direction, plus de voile laiteux dans les pièces sombres
-  (`23e8243c3`, #1395).
+  (`23e8243c3`, #1395) ; par CristianCiubancan, l'exposition de DLSS mesurée sur la scène quand
+  le jeu n'en donne pas, moins de franges colorées la nuit (`a6c2dc348`, #2117).
 - **[ToLIManl/VIctory-Hydra](https://github.com/ToLIManl/VIctory-Hydra)** et
   **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (GPL-3.0) : l'idée d'une
   attente des pipelines courte par image (Hydra `207130a47`, 30 ms ; ReVIctory 5 ms).
