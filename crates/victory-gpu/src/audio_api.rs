@@ -39,15 +39,16 @@ pub fn set_muted(mute: bool) -> windows::core::Result<Sessions> {
                 continue;
             }
             out.ours += 1;
-            if let Ok(meter) = control.cast::<IAudioMeterInformation>() {
-                if let Ok(p) = meter.GetPeakValue() {
-                    out.peak = out.peak.max(p);
-                }
+            if let Ok(meter) = control.cast::<IAudioMeterInformation>()
+                && let Ok(p) = meter.GetPeakValue()
+            {
+                out.peak = out.peak.max(p);
             }
-            if let Ok(volume) = control.cast::<ISimpleAudioVolume>() {
-                if volume.SetMute(mute, std::ptr::null()).is_ok() && volume.GetMute().is_ok_and(|m| m.as_bool()) {
-                    out.muted += 1;
-                }
+            if let Ok(volume) = control.cast::<ISimpleAudioVolume>()
+                && volume.SetMute(mute, std::ptr::null()).is_ok()
+                && volume.GetMute().is_ok_and(|m| m.as_bool())
+            {
+                out.muted += 1;
             }
         }
     }
