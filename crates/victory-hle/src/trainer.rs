@@ -854,8 +854,13 @@ impl Model for Trainer {
         }
     }
 
+    /// Tab: the search page; on it, a new search (the text typed is cleared).
     fn search(&mut self) {
-        if self.page != Page::Search {
+        if self.page == Page::Search {
+            self.query.clear();
+            self.find();
+            self.cursor = Some(0);
+        } else {
             self.go(Page::Search);
         }
     }
@@ -952,6 +957,13 @@ mod tests {
         assert_eq!(rows[0].value, "meteo");
         assert!(rows.len() > 1 && rows[1..].iter().all(|r| api::fold(&r.label).contains("meteo") || api::fold(&r.hint).contains("meteo")), "{:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
         assert!(rows[1].hint.starts_with("Dans : "));
+        // Tab again: a new search, the text cleared.
+        t.search();
+        assert_eq!(t.query(), Some(String::new()));
+        assert_eq!(t.take_cursor(), Some(0));
+        for c in "meteo".chars() {
+            t.type_char(c);
+        }
         while t.erase() {}
         assert!(!t.erase());
         t.back();

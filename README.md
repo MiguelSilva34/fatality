@@ -81,6 +81,8 @@ $env:FATALITY_MOD_MENU = "1"
 target\release\fatality.exe play "D:\Games\GTA6\game_scarlett_master.exe" --series-s
 ```
 
+<img src="docs/media/18-mod-menu-v2.jpg" width="70%" alt="The F2 mod menu, version 2: a search result, a notification, the Christmas header">
+
 | Key | Pad | In the menu |
 |---|---|---|
 | **F2** | **View + D-pad Right** | Show or hide the menu |
@@ -121,6 +123,9 @@ favourites, hotkeys and bookmarks are kept in `modmenu.ini` in `%LOCALAPPDATA%\F
 `FATALITY_HOME`). The menu's labels are in French. Every action calls the game's own script
 functions locally: **single player only**, nothing is sent over the network and the save is not
 edited. `FATALITY_MOD_MENU_BLEND=0` draws the menu without see-through (a plain copy).
+The menu's letters are made during the loading screens, so opening it does not stall a frame;
+shown, it costs about 0.1 ms a frame, and nothing when hidden. The keys and the pad only work
+while the game's window is in front.
 
 ## Gallery
 

@@ -224,9 +224,10 @@ fn read_keys() {
                 }
             }
         }
-        // The first pad XInput has.
+        // The first pad XInput has; only with the game's window in front, as the keyboard (a pad
+        // used in another window must not open the menu or run its lines).
         let mut buttons = 0u16;
-        for slot in 0..4 {
+        for slot in (0..4).filter(|_| ours) {
             let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot, &mut st) } == 0 {
@@ -335,6 +336,9 @@ pub(super) struct ModMenu {
     slide: Option<(List, f32, i32, Instant)>,
     knobs: Vec<(String, Tween)>,
     painter: Option<Painter>,
+    /// A painter being made on a thread of its own (letters, the still parts) for a scale: the
+    /// first opening then costs no hitch.
+    making: Option<(i32, std::sync::mpsc::Receiver<Painter>)>,
     gpu: Option<gpu::Gpu>,
     failed: bool,
     painted: Option<Painted>,
@@ -372,6 +376,7 @@ impl ModMenu {
             slide: None,
             knobs: Vec::new(),
             painter: None,
+            making: None,
             gpu: None,
             failed: false,
             painted: None,
@@ -555,33 +560,74 @@ impl ModMenu {
         }
     }
 
+    /// The painter for this scale: asked of a thread at once, taken when made, with the card's
+    /// parts made then (on this thread). A frame or two without the menu until then.
+    fn prepare(&mut self, host: &Host, scale: i32) {
+        if self.painter.as_ref().is_some_and(|p| p.lay.rs == scale) {
+            return;
+        }
+        if let Some((s, rx)) = &self.making
+            && *s == scale
+        {
+            match rx.try_recv() {
+                Ok(p) => {
+                    self.making = None;
+                    self.install(host, p);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.making = None;
+                    self.install(host, Painter::new(scale, crate::modmenu_api::theme()));
+                }
+            }
+            return;
+        }
+        let theme = crate::modmenu_api::theme();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let made = std::thread::Builder::new().name("fatality mod menu letters".into()).spawn(move || {
+            let _ = tx.send(Painter::new(scale, theme));
+        });
+        match made {
+            Ok(_) => self.making = Some((scale, rx)),
+            Err(_) => self.install(host, Painter::new(scale, theme)),
+        }
+    }
+
+    fn install(&mut self, host: &Host, p: Painter) {
+        let t0 = Instant::now();
+        let blend = crate::modmenu_api::flag("MOD_MENU_BLEND").as_deref() != Some("0");
+        std::mem::forget(self.gpu.take());
+        self.gpu = gpu::Gpu::new(host, p.lay.sheet, blend);
+        self.failed = self.gpu.is_none();
+        tracing::info!(
+            scale = p.lay.rs,
+            system_letters = p.fonts.system,
+            blending = self.gpu.as_ref().is_some_and(|g| g.blends()),
+            card_parts_us = t0.elapsed().as_micros() as u64,
+            "mod menu: drawing made (ahead of its first opening)"
+        );
+        self.painter = Some(p);
+        self.painted = None;
+        self.widget_painted = None;
+        for t in &mut self.toasts {
+            t.painted = false;
+        }
+    }
+
     /// Records the menu's parts onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
         if !self.on || self.failed || CLEAN.load(Ordering::Relaxed) {
             return;
         }
         let now = Instant::now();
+        // Made ahead, from the first frames (the loading screens), not at the first opening.
+        self.prepare(host, (height / 540).max(1) as i32);
         let open = self.open.at(now);
         let widget = INFO_ON.load(Ordering::Relaxed);
         if open <= 0.001 && self.toasts.is_empty() && !widget {
             return;
         }
         let t0 = Instant::now();
-        let scale = (height / 540).max(1) as i32;
-        if self.painter.as_ref().is_none_or(|p| p.lay.rs != scale) {
-            let p = Painter::new(scale, crate::modmenu_api::theme());
-            let blend = crate::modmenu_api::flag("MOD_MENU_BLEND").as_deref() != Some("0");
-            std::mem::forget(self.gpu.take());
-            self.gpu = gpu::Gpu::new(host, p.lay.sheet, blend);
-            self.failed = self.gpu.is_none();
-            tracing::info!(scale, system_letters = p.fonts.system, blending = self.gpu.as_ref().is_some_and(|g| g.blends()), "mod menu: drawing made");
-            self.painter = Some(p);
-            self.painted = None;
-            self.widget_painted = None;
-            for t in &mut self.toasts {
-                t.painted = false;
-            }
-        }
         let (Some(painter), Some(gpu)) = (self.painter.as_mut(), self.gpu.as_mut()) else { return };
         let theme = crate::modmenu_api::theme();
         if theme != painter.theme {
@@ -648,7 +694,7 @@ impl ModMenu {
             painted_any = true;
         }
         // Where the parts go.
-        let s = scale;
+        let s = lay.rs;
         let mut parts = Vec::with_capacity(5);
         if open > 0.001 {
             let slide = ((1.0 - open) * -18.0 * s as f32) as i32;
