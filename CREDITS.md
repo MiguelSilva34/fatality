@@ -37,6 +37,10 @@ sont gardées telles quelles.
 - **[ToLIManl/VIctory-Hydra](https://github.com/ToLIManl/VIctory-Hydra)** et
   **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (GPL-3.0) : l'idée d'une
   attente des pipelines courte par image (Hydra `207130a47`, 30 ms ; ReVIctory 5 ms).
+  De ReVIctory (zeex64, `cac3d3c73`), les corrections de clignotement venues de
+  [Zelbrad/VIda](https://github.com/Zelbrad/VIda) (`471c423`) et de VIctory-AMD-UM (MTrv0) :
+  image d'occlusion CPU lointaine en attente, tampons placés sans largeur pris par leur vue,
+  tables à vues UAV copiées à l'enregistrement.
 - **[ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)** : l'import des
   sauvegardes de la version PS5 (via Neo).
 - **[modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi)** : la NativeDB

@@ -119,6 +119,38 @@ impl TablePlan {
     }
 }
 
+/// The widest table (in descriptors) copied when recorded for its unordered
+/// access views ([`uav_snapshot`]).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+/// Tables copied when recorded for their unordered access views, since the
+/// start.
+static UAV_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `group`, a table with unordered access views, is copied now
+/// rather than read from the title's slots when the card runs the list
+/// (`VICTORY_SNAPSHOT_UAV_TABLES`, on unless 0; from ReVIctory cac3d3c73,
+/// zeex64, by VIda): lists run frames after they are recorded, and the title
+/// writes its slots anew for its next frame meanwhile; a culling pass then
+/// wrote its results into the next frame's buffer, or into a null view, and
+/// what it culled for was drawn from an empty list (trees, terrain pieces
+/// and shadows gone for a frame). Not for tables picked by index (they can
+/// be wide).
+fn uav_snapshot(group: &TableGroup) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = group.has_uav
+        && group.indexed.is_empty()
+        && group.max_dword / 8 < UAV_SNAPSHOT_MOST
+        && *ON.get_or_init(|| crate::flag("SNAPSHOT_UAV_TABLES").is_none_or(|v| v.trim() != "0"));
+    if on {
+        let n = UAV_SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n == 1 << 20 {
+            tracing::info!(times = n, "tables with unordered access views copied when recorded (VICTORY_SNAPSHOT_UAV_TABLES)");
+        }
+    }
+    on
+}
+
 impl TableGroup {
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
@@ -5185,6 +5217,7 @@ impl State {
         for group in &plan.groups {
             let slot = group.slot;
             let needs_snapshot = group.has_cbv
+                || uav_snapshot(group)
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|(heap, _)| {
                         heap.host()
