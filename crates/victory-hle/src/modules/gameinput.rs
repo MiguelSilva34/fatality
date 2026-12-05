@@ -1973,6 +1973,64 @@ static WHEEL_STATE: Mutex<WheelState> = Mutex::new(WheelState {
 static PAD_DELIVERED_TS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static WAS_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// How long View is kept from the title when it starts a press, with the F2 menu on
+/// (`FATALITY_MOD_MENU=1`): long enough for D-pad Right to follow it into the menu's combo.
+const VIEW_HOLD: Duration = Duration::from_millis(150);
+/// How long a short View press kept back is then given to the title.
+const VIEW_TAP: Duration = Duration::from_millis(100);
+
+/// View on one pad while the F2 menu's combo (View + D-pad Right) may be starting
+/// ([`hold_view`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewHold {
+    /// When View went down.
+    since: Option<Instant>,
+    /// D-pad Right came while View was down: the press is the menu's, until both are up.
+    combo: bool,
+    /// A short press kept back is given to the title until then.
+    tap_until: Option<Instant>,
+}
+
+/// The buttons the title sees: before, View reached it before D-pad Right had opened the menu,
+/// and the map or the pause came up with the menu. A press of View is kept back
+/// [`VIEW_HOLD`]; if D-pad Right comes meanwhile, both are the menu's until let go; if not, a
+/// longer hold goes through, and a shorter one is given afterwards for [`VIEW_TAP`].
+fn hold_view(st: &mut ViewHold, buttons: u32, now: Instant) -> u32 {
+    if buttons & VIEW != 0 {
+        let since = *st.since.get_or_insert(now);
+        st.tap_until = None;
+        if buttons & RIGHT != 0 && now.duration_since(since) < VIEW_HOLD {
+            st.combo = true;
+        }
+        if st.combo {
+            return buttons & !(VIEW | RIGHT);
+        }
+        if now.duration_since(since) < VIEW_HOLD {
+            return buttons & !VIEW;
+        }
+        return buttons;
+    }
+    if let Some(since) = st.since.take()
+        && !st.combo
+        && now.duration_since(since) < VIEW_HOLD
+    {
+        st.tap_until = Some(now + VIEW_TAP);
+    }
+    if st.combo {
+        if buttons & RIGHT != 0 {
+            return buttons & !RIGHT;
+        }
+        st.combo = false;
+    }
+    match st.tap_until {
+        Some(until) if now < until => buttons | VIEW,
+        _ => {
+            st.tap_until = None;
+            buttons
+        }
+    }
+}
 static USER_WANT_CAPTURE: AtomicBool = AtomicBool::new(true);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static SWALLOW_LMB: AtomicBool = AtomicBool::new(false);
@@ -2644,6 +2702,8 @@ mod host {
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
+        /// View kept back while the F2 menu's pad combo may be starting (`super::hold_view`).
+        views: [super::ViewHold; PADS],
     }
 
     impl Host {
@@ -2816,7 +2876,12 @@ mod host {
             let mut pad = self.pads[slot]?;
             // The F2 trainer menu reads the pad itself while it is shown: the title sees it idle.
             if victory_gpu::modmenu_api::MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                self.views[slot] = super::ViewHold::default();
                 return Some(PadState::default());
+            }
+            // With the menu on, View starting its combo (View + D-pad Right) is not the title's.
+            if victory_gpu::modmenu_api::wanted() {
+                pad.buttons = super::hold_view(&mut self.views[slot], pad.buttons, Instant::now());
             }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
@@ -4251,5 +4316,36 @@ mod tests {
         let native = stick(hub, &host);
         assert_eq!((native.right_x, native.right_y), (0.0, 0.0), "{native:?}");
         assert_eq!(native.buttons, A);
+    }
+
+    /// View + D-pad Right opens the F2 menu: the title sees neither, even View pressed first.
+    #[test]
+    fn the_menu_combo_keeps_view_from_the_title() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut st = ViewHold::default();
+        assert_eq!(hold_view(&mut st, VIEW, t), 0, "View alone is kept back at first");
+        assert_eq!(hold_view(&mut st, VIEW | RIGHT, ms(60)), 0, "the combo");
+        assert_eq!(hold_view(&mut st, VIEW | RIGHT, ms(400)), 0, "still the menu's while held");
+        assert_eq!(hold_view(&mut st, RIGHT, ms(450)), 0, "Right let go last is the menu's too");
+        assert_eq!(hold_view(&mut st, 0, ms(500)), 0, "no View given back after a combo");
+        assert_eq!(hold_view(&mut st, RIGHT, ms(600)), RIGHT, "Right alone afterwards is the title's");
+    }
+
+    /// A short View press is given to the title late; a long one goes through after the wait.
+    #[test]
+    fn view_alone_still_reaches_the_title() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut st = ViewHold::default();
+        assert_eq!(hold_view(&mut st, VIEW | A, t), A, "View kept back, the rest goes through");
+        assert_eq!(hold_view(&mut st, 0, ms(80)), VIEW, "a tap is given once let go");
+        assert_eq!(hold_view(&mut st, 0, ms(150)), VIEW);
+        assert_eq!(hold_view(&mut st, 0, ms(200)), 0, "for a short while only");
+        assert_eq!(hold_view(&mut st, VIEW, ms(1000)), 0);
+        assert_eq!(hold_view(&mut st, VIEW, ms(1100)), 0);
+        assert_eq!(hold_view(&mut st, VIEW, ms(1200)), VIEW, "a hold goes through after the wait");
+        assert_eq!(hold_view(&mut st, VIEW | RIGHT, ms(1300)), VIEW | RIGHT, "Right late is no combo");
+        assert_eq!(hold_view(&mut st, 0, ms(1400)), 0, "and no tap after a hold");
     }
 }
