@@ -936,14 +936,15 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // dedup_by passes the later range first and keeps the earlier one.
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    out
+        previous.1 = previous.1.max(next.1);
+        true
+    });
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -953,17 +954,15 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// so a piece that held several ranges was hashed once for each.
 pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
-    let mut out: Vec<CardSpan> = Vec::new();
-    for run in runs {
-        match out.last_mut() {
-            Some(last) if run.first <= last.first + last.pieces => {
-                last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                last.to = last.to.max(run.to);
-            }
-            _ => out.push(run),
+    runs.dedup_by(|next, previous| {
+        if next.first > previous.first + previous.pieces {
+            return false;
         }
-    }
-    out
+        previous.pieces = previous.pieces.max(next.first + next.pieces - previous.first);
+        previous.to = previous.to.max(next.to);
+        true
+    });
+    runs
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -4122,23 +4121,36 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
+        let mut parts = Vec::with_capacity(if pending.is_empty() { 1 } else { 2 });
+        parts.push(self.inside(address, len));
         for &(a, e) in pending.iter() {
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
+            if parts.is_empty() {
+                break;
             }
-            parts = rest;
+            let (a, e) = self.inside(a, e - a);
+            // Only the consecutive parts with to > a and from < e can change.
+            // A zero-width declaration strictly inside a part still splits it.
+            let first = parts.partition_point(|&(_, to)| to <= a);
+            let Some(&(from, to)) = parts.get(first) else { continue };
+            if from >= e {
+                continue;
+            }
+            if from < a && e < to {
+                parts[first].1 = a;
+                parts.insert(first + 1, (e, to));
+                continue;
+            }
+            let mut last = first + 1 + parts[first + 1..].partition_point(|&(from, _)| from < e);
+            let mut remove = first;
+            if from < a {
+                parts[first].1 = a;
+                remove += 1;
+            }
+            if e < parts[last - 1].1 {
+                parts[last - 1].0 = e;
+                last -= 1;
+            }
+            parts.drain(remove..last);
         }
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);

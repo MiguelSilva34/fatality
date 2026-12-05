@@ -1081,7 +1081,11 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if let Some(pattern) = self.xor {
-            self.walk_xor::<DETILE>(pattern, src, dst, m, first, row_pitch, depth_pitch);
+            if m.height >= 8 && m.width >= 32 {
+                self.walk_xor::<DETILE, true>(pattern, src, dst, m, first, row_pitch, depth_pitch);
+            } else {
+                self.walk_xor::<DETILE, false>(pattern, src, dst, m, first, row_pitch, depth_pitch);
+            }
             return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -1141,7 +1145,7 @@ impl Layout {
     /// [`Layout::walk`] for an XOR mode: runs of elements whose x bits land
     /// on consecutive address bits, the rest one element at a time.
     #[allow(clippy::too_many_arguments)]
-    fn walk_xor<const DETILE: bool>(
+    fn walk_xor<const DETILE: bool, const PACKED: bool>(
         &self,
         pattern: &XorPattern,
         src: &[u8],
@@ -1153,7 +1157,8 @@ impl Layout {
     ) {
         let n = self.desc.element_bytes as usize;
         let element_log2 = n.trailing_zeros();
-        let bits = self.alignment.trailing_zeros() as usize;
+        let log2 = self.alignment.trailing_zeros();
+        let bits = log2 as usize;
         // x bit i is plain when it alone gives address bit element_log2 + i
         // and appears in no other address bit.
         let plain = |i: u32| {
@@ -1169,22 +1174,73 @@ impl Layout {
                 })
         };
         let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
-        let tail_x = m.tail.map_or(0, |t| t.x);
+        let [bw, bh, _] = self.block;
+        let (tail_x, tail_y) = (m.tail.map_or(0, |t| t.x), m.tail.map_or(0, |t| t.y));
+
+        // The low address bits are linear under XOR. Compute the x part
+        // once for every run, then combine it with the y and z parts.
+        let count = (m.width + tail_x % run).div_ceil(run);
+        let mut runs = Vec::with_capacity(count as usize);
+        let mut x = 0;
+        while x < m.width {
+            let column = x + tail_x;
+            let len = (run - column % run).min(m.width - x);
+            let block = u64::from(column / bw) << log2;
+            let swizzled = xor_offset(pattern, log2, column, 0, 0);
+            runs.push((block, swizzled, x as usize * n, len as usize * n));
+            x += len;
+        }
+
+        // A tail can begin or end partway through a run. The whole runs
+        // in between have equal length and start on the tiled chunk boundary.
+        let run_bytes = run as usize * n;
+        let (head, end) = if PACKED
+            && count >= 8
+            && matches!(run_bytes, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+            && run_bytes.trailing_zeros() <= log2
+            && pattern.get(..element_log2 as usize).is_some_and(|low| low.iter().all(|&bits| bits == [0; 3]))
+        {
+            let head = usize::from(runs[0].3 != run_bytes);
+            let end = runs.len() - usize::from(runs[runs.len() - 1].3 != run_bytes);
+            (head, end)
+        } else {
+            (0, 0)
+        };
+        let body = &runs[head..end];
+        let pitch = u64::from(m.pitch / bw);
         for z in 0..m.depth {
+            let (slice, _) = self.split(first + z);
+            let base = u64::from(slice) * self.slice_size + m.offset;
+            let z_bits = xor_offset(pattern, log2, 0, 0, first + z);
             for y in 0..m.height {
+                let row = y + tail_y;
+                let row_block = base + ((u64::from(row / bh) * pitch) << log2);
+                let row_bits = xor_offset(pattern, log2, 0, row, 0) ^ z_bits;
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                let mut x = 0;
-                while x < m.width {
-                    let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
-                        run
-                    } else {
-                        1
-                    };
-                    let tiled = self.xor_address(pattern, m, x, y, first + z) as usize;
-                    let at = linear_row + x as usize * n;
-                    copy_run::<DETILE>(src, dst, tiled, at, len as usize * n);
-                    x += len;
+                let offset = |block, bits| (row_block + block + (row_bits ^ bits)) as usize;
+                let copy = |src: &[u8], dst: &mut [u8], runs: &[(u64, u64, usize, usize)]| {
+                    for &(block, bits, linear, len) in runs {
+                        copy_run::<DETILE>(src, dst, offset(block, bits), linear_row + linear, len);
+                    }
+                };
+                if !PACKED || body.is_empty() || !row_block.is_multiple_of(run_bytes as u64) {
+                    copy(src, dst, &runs);
+                    continue;
                 }
+                let at = linear_row + body[0].2;
+                let offsets = body.iter().map(|&(block, bits, _, _)| offset(block, bits));
+                copy(src, dst, &runs[..head]);
+                match run_bytes {
+                    1 => copy_equal_xor_runs::<1, DETILE>(src, dst, at, offsets),
+                    2 => copy_equal_xor_runs::<2, DETILE>(src, dst, at, offsets),
+                    4 => copy_equal_xor_runs::<4, DETILE>(src, dst, at, offsets),
+                    8 => copy_equal_xor_runs::<8, DETILE>(src, dst, at, offsets),
+                    16 => copy_equal_xor_runs::<16, DETILE>(src, dst, at, offsets),
+                    32 => copy_equal_xor_runs::<32, DETILE>(src, dst, at, offsets),
+                    64 => copy_equal_xor_runs::<64, DETILE>(src, dst, at, offsets),
+                    _ => copy(src, dst, body),
+                }
+                copy(src, dst, &runs[end..]);
             }
         }
     }
@@ -1277,6 +1333,30 @@ fn copy_runs<const N: usize, const DETILE: bool>(
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
             tiled[(tiled_row + offset) / N] = *input;
+        }
+    }
+}
+
+/// Copy the fixed-width middle of an XOR row. The byte-array chunks
+/// have alignment one, including when the linear pitch adds padding.
+fn copy_equal_xor_runs<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    linear: usize,
+    offsets: impl ExactSizeIterator<Item = usize>,
+) {
+    let bytes = offsets.len() * N;
+    if DETILE {
+        let src = src.as_chunks::<N>().0;
+        let dst = dst[linear..][..bytes].as_chunks_mut::<N>().0;
+        for (out, at) in dst.iter_mut().zip(offsets) {
+            *out = src[at / N];
+        }
+    } else {
+        let src = src[linear..][..bytes].as_chunks::<N>().0;
+        let dst = dst.as_chunks_mut::<N>().0;
+        for (input, at) in src.iter().zip(offsets) {
+            dst[at / N] = *input;
         }
     }
 }

@@ -623,6 +623,13 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// Called only while the submitting thread prepares a refresh group. The
+/// async first-asking mode and unit tests have other journal writers that
+/// can end a submission's asking independently of this thread.
+pub(crate) fn kept_for_refresh() -> bool {
+    !cfg!(test) && ASK_FIRST.get() != Some(&true) && JOURNAL.try_read().is_ok_and(|j| j.kept)
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -862,6 +869,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_rest(ranges);
 }
 
+static ASK_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
 /// asking is begun as soon as the submission has the lock, on a thread kept
 /// for it ([`ask_first`]), beside the planning of the steps done on the card
@@ -883,8 +892,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// steps done on the card, which is made after the asking was begun, are
 /// asked there.
 pub(crate) fn first() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+    *ASK_FIRST.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
@@ -1222,6 +1230,10 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    if let &[copied_at] = taken {
+        return (ranged != 0 || copied_at != 0)
+            && j.written.get(&first).is_none_or(|&write| write <= copied_at.max(ranged));
+    }
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
@@ -1983,8 +1995,18 @@ impl Blocks {
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        let mut at = blocks.start;
+        while at < blocks.end {
+            let first = at % Self::IN_PIECE;
+            let len = (blocks.end - at).min(Self::IN_PIECE - first);
+            let last = first + len;
+            let piece = self.0.entry(at / Self::IN_PIECE)
+                .or_insert_with(|| Box::new([0; Self::WORDS]));
+            let first_word = first / 64;
+            for (i, word) in piece[first_word..last.div_ceil(64)].iter_mut().enumerate() {
+                *word |= in_word((first_word + i) * 64, first, last);
+            }
+            at += len;
         }
     }
 
@@ -2014,8 +2036,43 @@ impl Blocks {
         })
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.0.values().flat_map(|piece| piece.iter()).map(|word| word.count_ones() as usize).sum()
+    }
+}
+
+/// The placeholder sampling pass needs the number of held blocks every frame.
+struct HeldBlocks {
+    blocks: Blocks,
+    len: usize,
+}
+
+impl HeldBlocks {
+    const fn new() -> Self {
+        Self { blocks: Blocks::new(), len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn contains(&self, block: usize) -> bool {
+        self.blocks.contains(block)
+    }
+
+    fn insert(&mut self, block: usize) {
+        self.len += usize::from(self.blocks.insert(block));
+    }
+
+    fn remove(&mut self, block: usize) -> bool {
+        let removed = self.blocks.remove(block);
+        self.len -= usize::from(removed);
+        removed
+    }
+
+    fn range(&self, range: impl RangeBounds<usize>) -> impl Iterator<Item = usize> + '_ {
+        self.blocks.range(range)
     }
 }
 
@@ -2135,7 +2192,7 @@ struct Guards {
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
-    held: Blocks,
+    held: HeldBlocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -2209,7 +2266,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
     clean: Blocks::new(),
     absent: Blocks::new(),
-    held: Blocks::new(),
+    held: HeldBlocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -2786,9 +2843,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         }
         done
     };
-    let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.insert_all(from..to);
-        g.clean.insert_all(from..to);
+    let note_one = |g: &mut Guards, block| {
+        g.protected.insert(block);
+        g.clean.insert(block);
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -2800,19 +2857,24 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
     let any_soft = soft.iter().any(|&(at, n)| at < to * BLOCK && at + n > from * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
     if !any_soft && set(from, to) {
-        note(g, from, to);
+        if to - from == 1 {
+            note_one(g, from);
+        } else {
+            g.protected.insert_all(from..to);
+            g.clean.insert_all(from..to);
+        }
         return;
     }
     let mut uncommitted_until = from;
     for block in from..to {
         if in_books(block) {
-            note(g, block, block + 1);
+            note_one(g, block);
             SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
+            note_one(g, block);
             continue;
         }
         PROTECTED.clear(block);
@@ -5096,6 +5158,25 @@ mod tests {
         assert!(!landed.since(usize::MAX / 4096, 0, 1));
     }
 
+    #[test]
+    fn count_held_blocks_once() {
+        let mut held = HeldBlocks::new();
+        let blocks = [3, 64, Blocks::IN_PIECE];
+        assert_eq!(held.len(), 0);
+        for (i, block) in blocks.into_iter().enumerate() {
+            held.insert(block);
+            held.insert(block);
+            assert_eq!(held.len(), i + 1);
+        }
+        assert!(held.range(..).eq(blocks));
+        for (i, block) in blocks.into_iter().enumerate() {
+            assert!(held.remove(block));
+            assert!(!held.remove(block));
+            assert_eq!(held.len(), blocks.len() - i - 1);
+        }
+        assert!(held.range(..).next().is_none());
+    }
+
     /// The set of blocks against another of the same.
     #[test]
     fn blocks_are_a_set() {
@@ -5110,6 +5191,10 @@ mod tests {
             let block = [0, 63, Blocks::IN_PIECE, 3 * Blocks::IN_PIECE - 70][next(4)] + next(140);
             if next(3) == 0 {
                 assert_eq!(set.remove(block), other.remove(&block));
+            } else if round % 7 == 0 {
+                let range = block..block + next(140);
+                set.insert_all(range.clone());
+                other.extend(range);
             } else {
                 assert_eq!(set.insert(block), other.insert(block));
             }

@@ -1,8 +1,9 @@
 //! What was recorded, put in order: the Chrome trace, and the text summary
 //! with the chain each present came out of.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use super::record::{COMPUTE, COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
 
@@ -327,18 +328,32 @@ impl Trace {
         let spans = self.spans.get(&thread).unwrap_or(&none);
         // The spans that touch it (a span is at most some frames long).
         let end = spans.partition_point(|&i| self.events[i].t0 < to);
-        let touching: Vec<&Event> =
-            spans[..end].iter().map(|&i| &self.events[i]).filter(|e| e.t1 > from).collect();
+        let mut touching = Vec::new();
         let mut edges: Vec<u64> = vec![from, to];
-        for e in &touching {
+        for &i in &spans[..end] {
+            let e = &self.events[i];
+            if e.t1 <= from {
+                continue;
+            }
+            touching.push(i);
             edges.extend([e.t0, e.t1].iter().filter(|t| **t > from && **t < to));
         }
         edges.sort_unstable();
         edges.dedup();
+        let mut pending = touching.into_iter().peekable();
+        let mut active = BinaryHeap::new();
         let mut parts: Vec<Part> = Vec::new();
         for pair in edges.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            let inner = touching.iter().filter(|e| e.t0 <= a && e.t1 >= b).max_by_key(|e| (e.t0, std::cmp::Reverse(e.t1)));
+            // Trace::new stably sorts by (start, descending end), so the
+            // largest covering index wins, including the last exact tie.
+            while let Some(i) = pending.next_if(|&i| self.events[i].t0 <= a) {
+                active.push(i);
+            }
+            while active.peek().is_some_and(|&i| self.events[i].t1 < b) {
+                active.pop();
+            }
+            let inner = active.peek().map(|&i| &self.events[i]);
             let cause = match inner {
                 Some(e) if e.kind == Kind::Calls => {
                     // Of a run of list calls, the part that was ours.
@@ -493,10 +508,12 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
 /// The summary.
 pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
     let mut text = String::new();
-    let Some((&(start, _), &(stop, _))) = trace.frames.first().zip(trace.frames.last()) else {
-        return "no frames\n".into();
+    let (start, stop) = match trace.frames.as_slice() {
+        [] => return "no frames\n".into(),
+        [_] => return "no complete frame intervals\n".into(),
+        [first, .., last] => (first.0, last.0),
     };
-    let frames = (trace.frames.len() - 1).max(1) as f64;
+    let frames = (trace.frames.len() - 1) as f64;
     let mut labels: HashMap<u32, String> = HashMap::new();
     for (&id, (_, name, begun)) in after.all.iter().chain(before.all.iter()) {
         labels.entry(id).or_insert_with(|| match name.is_empty() {
@@ -511,14 +528,12 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     let _ = writeln!(text, "{} frames in {:.1} ms ({:.1} ms a frame); {} events", frames, ms(stop - start), ms(stop - start) / frames, trace.events.len());
 
     // The chains.
-    let mut all: Vec<Part> = Vec::new();
     for pair in trace.frames.windows(2) {
         let chain = trace.chain(pair[1].1, pair[1].0, pair[0].0);
         let _ = writeln!(text, "\nframe of {:.1} ms, present on {}: the chain it came out of, by cause", ms(pair[1].0 - pair[0].0), label(pair[1].1));
         for (cause, sum) in by_cause(&chain, &label).into_iter().take(24) {
             let _ = writeln!(text, "  {:7.2} ms  {cause}", ms(sum));
         }
-        all.extend(chain);
     }
     let whole = trace.chain(trace.frames.last().map_or(0, |f| f.1), stop, start);
     let _ = writeln!(text, "\nthe chain back through all frames, per frame, by cause");
@@ -679,15 +694,27 @@ fn self_waker(trace: &Trace, thread: u32, w: &Wait) -> Option<(u32, u64)> {
     trace.waker(thread, w)
 }
 
-fn escaped(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| match c {
-            '"' => vec!['\\', '"'],
-            '\\' => vec!['\\', '\\'],
-            c if (c as u32) < 32 => vec![' '],
-            c => vec![c],
-        })
-        .collect()
+fn escaped(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let Some(first) = text.bytes().position(|b| matches!(b, 0..=31 | b'"' | b'\\')) else {
+        return Cow::Borrowed(text);
+    };
+    // The match is ASCII, so it is also a UTF-8 character boundary.
+    let (prefix, suffix) = text.split_at(first);
+    let mut out = String::with_capacity(text.len());
+    out.push_str(prefix);
+    for c in suffix.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\0'..='\u{1f}' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// The Chrome trace.
@@ -723,14 +750,20 @@ pub(super) fn chrome(
             )?,
             Kind::Sample => {
                 let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(&[][..], |s| &s[..]);
-                let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"",
                     escaped(&names.of(e.a as usize)),
                     e.a,
-                    stack.join(" ")
                 )?;
+                let mut addresses = stack.iter().take_while(|&&address| address != 0);
+                if let Some(first) = addresses.next() {
+                    write!(out, "{first:#x}")?;
+                }
+                for address in addresses {
+                    write!(out, " {address:#x}")?;
+                }
+                out.write_all(b"\"}}")?;
             }
             Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,
             Kind::Wait => {
@@ -739,7 +772,7 @@ pub(super) fn chrome(
                     out,
                     ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"wait\",\"cname\":\"grey\",\
                      \"name\":\"wait\",\"args\":{{\"what\":\"{}\",\"object\":\"{:#x}\",\"fence\":\"{}\",\"at\":\"{}\"}}}}",
-                    e.name,
+                    escaped(e.name),
                     e.a,
                     e.b,
                     escaped(&site)
@@ -785,8 +818,18 @@ pub(super) fn chrome(
     writeln!(out, "\n]}}")
 }
 
+fn summary_path(file: &Path) -> PathBuf {
+    let Some(ext) = file.extension().filter(|ext| ext.to_string_lossy().trim_end_matches(' ').eq_ignore_ascii_case("txt")) else {
+        return file.with_extension("txt");
+    };
+    // Windows output paths can differ in case and still name the same file.
+    let mut suffix = ext.to_os_string();
+    suffix.push(".summary.txt");
+    file.with_extension(suffix)
+}
+
 /// Writes both files.
-pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
+pub(super) fn write(file: &Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);
     let trace = Trace::new(data.events, &stamps);
@@ -794,7 +837,7 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
-    let beside = file.with_extension("txt");
+    let beside = summary_path(file);
     let written = std::fs::write(&beside, text).and_then(|()| {
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
         chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
@@ -810,6 +853,14 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_text_trace_keeps_a_separate_summary() {
+        assert_eq!(summary_path(Path::new("trace.json")), Path::new("trace.txt"));
+        assert_eq!(summary_path(Path::new("trace.txt")), Path::new("trace.txt.summary.txt"));
+        assert_eq!(summary_path(Path::new("trace.TXT")), Path::new("trace.TXT.summary.txt"));
+        assert_eq!(summary_path(Path::new("trace.txt ")), Path::new("trace.txt .summary.txt"));
+    }
+
     fn event(kind: Kind, name: &'static str, thread: u32, t: (u64, u64), a: u64, b: u64) -> Event {
         Event {
             t0: t.0,
@@ -824,8 +875,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chrome_escapes_wait_labels() {
+        let trace = Trace::new(vec![event(Kind::Wait, r#"wait "copy" \ fence"#, 1, (20, 60), 5, 0)], &[]);
+        let mut json = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), &mut json).unwrap();
+
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains(r#""what":"wait \"copy\" \\ fence""#), "{json}");
+    }
+
+    #[test]
+    fn escaping_borrows_plain_labels_and_keeps_the_trace_format() {
+        use std::borrow::Cow;
+
+        assert!(matches!(escaped("pipeline Δ"), Cow::Borrowed("pipeline Δ")));
+        assert_eq!(escaped("Δ\"\\\0\n\u{7f}"), "Δ\\\"\\\\  \u{7f}");
+    }
+
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {
         parts.iter().map(|p| (p.thread, p.from, p.to, p.cause.as_str())).collect()
+    }
+
+    #[test]
+    fn doing_uses_the_last_exact_tie_and_resumes_the_covering_span() {
+        let events = vec![
+            event(Kind::Span, "outer", 1, (1, 15), 0, 0),
+            event(Kind::Span, "longer", 1, (3, 9), 0, 0),
+            event(Kind::Span, "first", 1, (3, 7), 0, 0),
+            event(Kind::Kernel, "last", 1, (3, 7), 0, 0),
+            event(Kind::Span, "crossing", 1, (6, 10), 0, 0),
+        ];
+        let trace = Trace::new(events, &[]);
+        let mut parts = Vec::new();
+        trace.doing(1, 2, 16, &mut parts);
+        assert_eq!(
+            causes(&parts),
+            [
+                (1, 15, 16, OUTSIDE),
+                (1, 10, 15, "outer"),
+                (1, 6, 10, "crossing"),
+                (1, 3, 6, "kernel: last"),
+                (1, 2, 3, "outer"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sample_stack_keeps_hex_addresses_up_to_the_first_zero() {
+        let mut sample = event(Kind::Sample, "sample", 1, (100, 100), 1, 0);
+        sample.stack = 1;
+        let trace = Trace::new(vec![sample], &[]);
+        let mut stack = [0; DEPTH];
+        stack[..4].copy_from_slice(&[0x10, 0xff, 0, 0xabc]);
+        let mut names = Names { known: HashMap::from([(1, "sample".into())]), symbols: None };
+        let mut json = Vec::new();
+        chrome(&trace, &mut names, &[stack], &Threads::default(), &mut json).unwrap();
+        assert!(String::from_utf8(json).unwrap().contains(r#""stack":"0x10 0xff"}}"#));
     }
 
     /// The present's thread waited for the title's, which waited for the
@@ -949,6 +1055,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(held);
         let second = second.join().unwrap();
+        record::frame();
         let data = record::end();
         assert_eq!(data.lost, 0);
         let trace = Trace::new(data.events, &[]);
@@ -968,5 +1075,13 @@ mod tests {
         assert!(json.starts_with(b"{\"traceEvents\""));
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
+    }
+
+    #[test]
+    fn a_single_present_does_not_count_as_a_frame_interval() {
+        let trace = Trace::new(vec![event(Kind::Frame, "present", 1, (100, 100), 0, 0)], &[]);
+        let mut names = Names { known: HashMap::new(), symbols: None };
+        let threads = Threads::default();
+        assert_eq!(summary(&trace, &mut names, &[], &threads, &threads), "no complete frame intervals\n");
     }
 }
