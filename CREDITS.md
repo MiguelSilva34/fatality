@@ -30,7 +30,9 @@ sont gardées telles quelles.
 - **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)**
   (GPL-3.0, par thatblend) : présentations à rythme régulier ; par Stas Darevskiy, les rayons
   d'ombre sans structures comptés occlus, plus de grille de points blancs dans l'ombre
-  (`1c97379bf`, PR #3874).
+  (`1c97379bf`, PR #3874) ; par dheerajc8073, l'air diffusé près de l'œil borné par la
+  lumière vue dans cette direction, plus de voile laiteux dans les pièces sombres
+  (`23e8243c3`, #1395).
 - **[ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)** : l'import des
   sauvegardes de la version PS5 (via Neo).
 - **[modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi)** : la NativeDB

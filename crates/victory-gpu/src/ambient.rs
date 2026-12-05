@@ -288,6 +288,15 @@ fn air() -> f32 {
     })
 }
 
+/// Whether the air before the eye is held to the darker of the room's light and
+/// the surface seen in that direction (`clear_air`): on unless
+/// `VICTORY_AIR_ROOM_CAP=0`. Ported from SandBar (dheerajc8073, 23e8243c3, #1395,
+/// GPL-3): no milky green veil in dark rooms and menus any more.
+fn air_room_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AIR_ROOM_CAP").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The most light transparent surfaces and particles get from around them,
 /// as a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`;
 /// unset or 0: what the title has).
@@ -449,7 +458,10 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). Near the eye, no
+// more than the darker of the two: in a dark room (or a menu) whose mean the
+// lamps or the text raise, the air before a dark wall stayed as bright as that
+// mean, a milky green veil (SandBar #1395, 23e8243c3; AIR_ROOM_CAP).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -460,7 +472,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
+#ifdef AIR_ROOM_CAP
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float room = min(max(dot(cells[CELLS].rgb, LUMA), 0.0), seen_luma);
+    float cap = air * lerp(room, seen_luma, far);
+#else
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+#endif
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -732,7 +750,8 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let room = if air_room_cap() { "#define AIR_ROOM_CAP\n" } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{room}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
