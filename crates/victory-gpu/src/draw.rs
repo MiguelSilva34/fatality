@@ -135,7 +135,9 @@ static UAV_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 /// wrote its results into the next frame's buffer, or into a null view, and
 /// what it culled for was drawn from an empty list (trees, terrain pieces
 /// and shadows gone for a frame). Not for tables picked by index (they can
-/// be wide).
+/// be wide), and only while a quarter of the heap's dynamic slots is free
+/// (`HostHeap::dynamic_room`): such copies hold their slots until their list
+/// is reset, frames later, and a table refused a slot drops its draw.
 fn uav_snapshot(group: &TableGroup) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = group.has_uav
@@ -5217,11 +5219,16 @@ impl State {
         for group in &plan.groups {
             let slot = group.slot;
             let needs_snapshot = group.has_cbv
-                || uav_snapshot(group)
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|(heap, _)| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                        heap.host().is_some_and(|host| {
+                            group.needs_snapshot(heap, host.count(), table)
+                                // Copied for its unordered access views only
+                                // while a quarter of the dynamic slots is
+                                // free: past that, the title's slots as
+                                // before, never a dropped draw ([`uav_snapshot`]).
+                                || (uav_snapshot(group) && host.dynamic_room())
+                        })
                     }),
                     _ => false,
                 };

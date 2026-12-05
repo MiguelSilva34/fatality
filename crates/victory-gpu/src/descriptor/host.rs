@@ -2851,6 +2851,13 @@ impl HostHeap {
         self.marks.get(index).map(|write| write != 0)
     }
 
+    /// Whether more than a quarter of the dynamic slots is free: tables
+    /// copied only to be safe (`draw.rs` `uav_snapshot`) are not made past
+    /// that, so that the slots left go to the tables that must have them.
+    pub(crate) fn dynamic_room(&self) -> bool {
+        self.free.load(std::sync::atomic::Ordering::Relaxed) > self.dynamic / 4
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -2862,6 +2869,17 @@ impl HostHeap {
             let mut own = self.chunks[chunk_index()].lock().unwrap_or_else(|e| e.into_inner());
             if let Some(first) = bump(&mut own, n) {
                 return Some(self.count + first);
+            }
+            // Under a tenth free: runs are given back as their threads come
+            // by, and tables are taken one at a time (16 runs would hold
+            // 4,096 slots out of reach).
+            if self.free.load(std::sync::atomic::Ordering::Relaxed) < self.dynamic / 10 {
+                let (at, end) = std::mem::take(&mut *own);
+                drop(own);
+                if end > at {
+                    self.give_back(at, end - at);
+                }
+                return self.taken(n as usize, true).map(|first| self.count + first);
             }
             // A new run for this thread; what is left of the old one back.
             let (at, end) = std::mem::take(&mut *own);
@@ -2915,6 +2933,12 @@ impl HostHeap {
             }
             if !refused {
                 return None;
+            }
+            // Counted, and said at 1, 2, 4 ... refusals: each one drops a draw.
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let refusals = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if refusals.is_power_of_two() {
+                tracing::warn!(n, refusals, frame = crate::frame::current(), "dynamic descriptor slots refused a table since the start: its draw is dropped");
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
