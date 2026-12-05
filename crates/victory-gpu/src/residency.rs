@@ -43,8 +43,13 @@ pub(crate) fn allocation_error(error: &windows::core::Error) {
 /// Asks the next sweep (`crate::host`, once a second) for the emergency release: every spare
 /// upload chunk and scratch chunk, the kept snapshot buffers, the empty pool blocks and the
 /// allocator's free pages go back to Windows at once. `why`: see [`EMERGENCY_WHY`]. Allocates
-/// nothing (an allocation that failed may call it).
+/// nothing (an allocation that failed may call it). `VICTORY_SHARED_GOVERNOR=0` turns it off
+/// with the governor: nothing is asked (a refused snapshot buffer still empties the snapshot
+/// pool and asks again, `crate::shadow`).
 pub(crate) fn emergency(why: u8) {
+    if !shared_governor_on() {
+        return;
+    }
     EMERGENCY_AT.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
     EMERGENCY_WHY.store(why, Ordering::Relaxed);
     EMERGENCY_PENDING.store(true, Ordering::Relaxed);
@@ -62,8 +67,14 @@ pub(crate) fn take_emergency() -> Option<&'static str> {
     if made != 0 && now.saturating_sub(made) < 5_000 {
         return None;
     }
-    MADE.store(now.max(1), Ordering::Relaxed);
     EMERGENCY_PENDING.store(false, Ordering::Relaxed);
+    // Asked for while the last one was too recent and made only now: not if the cause has
+    // gone meanwhile (the shared group under 92 % and more than 2 GB of commit left).
+    let asked = EMERGENCY_AT.load(Ordering::Relaxed);
+    if now.saturating_sub(asked) >= 1_000 && shared_level() < 2 && commit_left().is_some_and(|left| left > 2 * GIB) {
+        return None;
+    }
+    MADE.store(now.max(1), Ordering::Relaxed);
     Some(match EMERGENCY_WHY.load(Ordering::Relaxed) {
         1 => "the card's driver refused memory (E_OUTOFMEMORY)",
         2 => "the commit left fell under 1.5 GB",

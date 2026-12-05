@@ -209,7 +209,8 @@ While playing, Fatality watches the memory Windows shares between RAM and the ca
 of your RAM: some 7 GB on 16 GB). From 80 % of it, it frees spare buffers sooner; from 92 %, it
 also slows texture streaming and makes an emergency release. **F3** shows `RAM ... COMMIT LEFT`
 and `SHARED used/budget` (`HIGH` or `FULL` when it is tight); with the low profile the FPS line
-shows `SHARED` and `COMMIT` too.
+shows `SHARED` and `COMMIT` too. `FATALITY_SHARED_GOVERNOR=0` turns that watch off, the
+emergency release with it.
 - Your copy of Grand Theft Auto VI for Xbox Series, version 1.0.2.1.
 - To build: [Rust](https://rustup.rs) (1.98.1, picked by `rust-toolchain.toml`) and the Visual
   Studio Build Tools ("Desktop development with C++").
