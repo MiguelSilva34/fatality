@@ -77,12 +77,25 @@ pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
     !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
-/// `VICTORY_SHADOW_RAYS_LIT=1`: shadow rays miss every node as other rays do
-/// while the structures are not built ([`occlusion_program`]). Part of the
-/// translation: the shader cache keys on it.
+/// Whether shadow rays are answered as occluded while the structures are not
+/// built, when no switch says ([`occlusion_program`]).
+const OCCLUDED_BY_DEFAULT: bool = true;
+
+/// Shadow rays miss every node as other rays do while the structures are not
+/// built ([`occlusion_program`]): `VICTORY_SHADOW_RAYS_OCCLUDED=0`, as the
+/// other switches turn off, or the upstream name `VICTORY_SHADOW_RAYS_LIT=1`;
+/// `VICTORY_SHADOW_RAYS_OCCLUDED=1` answers them occluded. Part of the
+/// translation: the shader cache keys on both.
 fn shadow_rays_lit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let occluded = match std::env::var("VICTORY_SHADOW_RAYS_OCCLUDED").ok().as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => OCCLUDED_BY_DEFAULT,
+        };
+        !occluded || std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1")
+    })
 }
 
 /// The pointer a box of a shadow program gives as its one child while the
