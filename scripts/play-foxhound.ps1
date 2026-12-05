@@ -166,7 +166,7 @@ $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
 $writer.WriteLine("# build=$Build preload=$($preload): fatality " + ($playArgs -join ' '))
 Write-Host "This window's log: $log"
 Push-Location $repo   # victory.toml is read from here
-try { & $victory @args 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
+try { & $victory @playArgs 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally { Pop-Location; $writer.Dispose() }
 # What `fatality play` returned: a title that failed is a failed start for whoever called this script.
 exit $LASTEXITCODE
