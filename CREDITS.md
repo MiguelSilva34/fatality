@@ -33,6 +33,9 @@ sont gardées telles quelles.
   (`1c97379bf`, PR #3874) ; par dheerajc8073, l'air diffusé près de l'œil borné par la
   lumière vue dans cette direction, plus de voile laiteux dans les pièces sombres
   (`23e8243c3`, #1395).
+- **[ToLIManl/VIctory-Hydra](https://github.com/ToLIManl/VIctory-Hydra)** et
+  **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (GPL-3.0) : l'idée d'une
+  attente des pipelines courte par image (Hydra `207130a47`, 30 ms ; ReVIctory 5 ms).
 - **[ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)** : l'import des
   sauvegardes de la version PS5 (via Neo).
 - **[modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi)** : la NativeDB

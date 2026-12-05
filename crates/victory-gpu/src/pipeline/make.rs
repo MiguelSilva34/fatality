@@ -463,14 +463,22 @@ fn ordinary_wait_outcome<T>(elapsed: Duration, result: Option<&Option<T>>) -> Op
     })
 }
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads, for draws
+/// (`VICTORY_PIPELINE_WAIT_MS`, 30 ms). A draw whose pipeline is not made by
+/// then is dropped for this frame and drawn in the next; dispatches
+/// (`compute_waits`), passes that run once (`once_wait`) and passes over the
+/// screen (`screen_budget`) have their own longer waits, so nothing that stays
+/// wrong for a scene comes of it. It was 500 ms: a frame of half a second each
+/// time a new draw met a pipeline not made yet, and often dropped all the same
+/// (a 512 ms hitch with `made=0` in free roam, 2026-12-05). The forks wait far
+/// less (ReVIctory 5 ms, VIctory-Hydra 207130a47 30 ms, GPL-3; the value only).
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(30);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
