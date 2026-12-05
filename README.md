@@ -13,8 +13,8 @@ from your own copy of the game.</p>
 
 > **No game files are included.** Fatality runs the game's code on your PC from files you own
 > (the Xbox Series v1.0.2.1 folder that contains `game_scarlett_master.exe`). It is not
-> affiliated with or endorsed by Rockstar Games, Take-Two Interactive, NVIDIA or AMD. See
-> [docs/asset-policy.md](docs/asset-policy.md).
+> affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft, NVIDIA or AMD.
+> See [Legal](#legal) and [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Quick start
 
@@ -311,6 +311,18 @@ built on **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak) and its f
 of the code is theirs: the Xbox program loader, the console API runtime, the Direct3D 12
 renderer, the shader recompiler, input and audio. Every project and author is listed in
 [CREDITS.md](CREDITS.md).
+
+## Legal
+
+Fatality is an independent open-source compatibility layer. It contains no game and runs only with
+files from a copy you lawfully acquired; it does not help anyone obtain or share games.
+
+| Document | What it covers |
+|---|---|
+| [LEGAL.md](LEGAL.md) | What Fatality is and is not, the law it relies on (EU Directive 2009/24/EC, French CPI L122-6-1), and what remains your responsibility |
+| [DISCLAIMER.md](DISCLAIMER.md) | Not an official product, trademarks, no warranty |
+| [COPYRIGHT_POLICY.md](COPYRIGHT_POLICY.md) | The project's rule, and how a rightholder can file a complaint |
+| [docs/asset-policy.md](docs/asset-policy.md) | What may and may not enter the repository |
 
 ## License
 
