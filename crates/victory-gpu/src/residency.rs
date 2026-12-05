@@ -492,6 +492,22 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < CRITICAL_COMMIT || shared_level() >= 2
 }
 
+/// Whether the textures' look-ahead is held to 16 MB a frame ([`prefetch_limit`]): as
+/// [`critical_commit`], but the shared memory at FULL alone holds it to 64 MB, as HIGH does.
+/// At FULL no new staging block is made anyway (`pool.rs`, which still asks
+/// [`critical_commit`]), so what the look-ahead asks for more is served from the blocks there
+/// are; at 16 MB a frame the 1 % low of a PC of 16 GB fell from 23-25 to 16.9 FPS standing
+/// still (the RAM mission's runs C0 against A1/B0, 2026-12-05). `VICTORY_FULL_LOOKAHEAD=16`:
+/// 16 MB at FULL too, as before.
+pub(crate) fn lookahead_critical() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OLD.get_or_init(|| std::env::var("VICTORY_FULL_LOOKAHEAD").is_ok_and(|v| v.trim() == "16")) {
+        return critical_commit();
+    }
+    let now = crate::host::coarse_ms();
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < CRITICAL_COMMIT
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {

@@ -3702,8 +3702,9 @@ impl State {
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
-                pressured,
-                crate::residency::critical_commit(),
+                // (the shared memory at FULL is pressure here, not critical: `lookahead_critical`)
+                pressured || crate::residency::shared_level() >= 2,
+                crate::residency::lookahead_critical(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
             )
