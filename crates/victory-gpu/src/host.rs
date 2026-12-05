@@ -7058,6 +7058,17 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        // Zeros into the target and unordered-access textures made since the
+        // last submission, ahead of every list of this one
+        // (`VICTORY_ZERO_TARGETS`, [`crate::fresh`]).
+        if crate::fresh::on()
+            && let Some(zeroing) = crate::fresh::take(&self.device)
+        {
+            lists.insert(0, Some(zeroing));
+            for first in firsts.iter_mut() {
+                *first += 1;
+            }
+        }
         crate::watch::ask_once_end();
         split.part(2);
         stage.next("submit: snapshots");

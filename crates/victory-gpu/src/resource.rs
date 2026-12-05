@@ -1991,6 +1991,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
         host.filled = fills(&r.desc);
+        if !host.filled {
+            // Zeros before its first use (`VICTORY_ZERO_TARGETS`, [`crate::fresh`]).
+            crate::fresh::note(&host.texture, state, r.desc.flags, r.desc.sample_count);
+        }
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
