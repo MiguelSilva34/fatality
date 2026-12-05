@@ -28,6 +28,8 @@ sont gardées telles quelles.
   et les jointures de masques de lanes lues dans les programmes pliés (item 59, `b8f365ad`,
   par Peter Großmann) ; en option, les draws qui n'attendent plus une compilation du pilote
   (item 60, PR #52, `93e71af5`, par Kajcsi).
+  Par la même branche, le lot d'économies par image d'avt0m4t (une cinquantaine de commits,
+  `1b694143..1cff63fa`, avec les corrections de revue de Kyle Soderlund ; `8aba4d90` laissé).
 - **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)**
   (GPL-3.0, par thatblend) : présentations à rythme régulier ; par Stas Darevskiy, les rayons
   d'ombre sans structures comptés occlus, plus de grille de points blancs dans l'ombre
