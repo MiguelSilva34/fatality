@@ -71,35 +71,63 @@ the settings, **F3** the statistics. Settings, logs and saves live in `%LOCALAPP
 
 ## Christmas update: mod menu
 
-🎄 Fatality now has an in-game **mod menu for single player**, opened with **F2**. It is off
-by default; turn it on before you start the game:
+🎄 Fatality has an in-game **mod menu for single player**, opened with **F2**. Version 2 is a
+new menu: see-through panel, smooth animations, a Christmas theme with snow (on by itself in
+December), notifications, a search over every page, favourites and hotkeys. It is off by
+default; turn it on before you start the game:
 
 ```powershell
 $env:FATALITY_MOD_MENU = "1"
 target\release\fatality.exe play "D:\Games\GTA6\game_scarlett_master.exe" --series-s
 ```
 
+<img src="docs/media/18-mod-menu-v2.jpg" width="70%" alt="The F2 mod menu, version 2: a search result, a notification, the Christmas header">
+
 | Key | Pad | In the menu |
 |---|---|---|
 | **F2** | **View + D-pad Right** | Show or hide the menu |
 | **Up / Down** | D-pad | Pick a line (hold to scroll) |
+| **Left / Right** | D-pad | Change a value (sliders, choices) |
+| **Page Up / Page Down**, **Home / End** | **LB / RB** | Jump through a long list |
 | **Enter** | **A** | Run the line or open the page |
 | **Backspace / Esc** | **B** | Back one page (closes the menu on the first page) |
+| **Tab** | **X** | Search every page by name (type letters, Enter runs a result) |
+| **F** | **Y** | Add the line to *Mes favoris*, or take it off |
+| **Numpad 1-9** | | On a line, menu open: bind that key to it. Menu closed: run it |
 
 While the menu is shown the game gets neither the keyboard nor the pad. What it does:
 
-- **Player:** god mode, heal (full health, the six vitals, blood cleared), never wanted,
-  noclip (ZQSD or WASD to move, Space up, Ctrl down, Shift faster), your position.
-- **Teleport:** to the map waypoint, save a position and come back to it, 10 m forward, 30 m up.
-- **Vehicles:** repair the one you are in, spawn a vehicle in front of you (two named ones, a
-  random one, or any model from the game's own list).
-- **Weapons:** infinite ammo, refill the weapon in hand.
-- **World:** time of day (morning, noon, evening, night), two weather types, random weather,
-  slow motion.
+- **Player:** god mode, heal, fast regeneration, never wanted (and +1 star), ignored by
+  everyone, invisible, no ragdoll, infinite stamina, run speed, super jump, no gravity, drunk,
+  noclip (ZQSD or WASD, Space up, Ctrl down, Shift faster), your position.
+- **Weapons:** infinite ammo, refill, explosive bullets, one-shot kills, the game's loadouts.
+- **Vehicles:** repair, indestructible, auto-repair, wash, flip, refuel, boost, engine power,
+  doors, locks, lights, tyres, the nearest vehicle, the trunk.
+- **Vehicle spawner:** about 300 named vehicles in seven families (cars, bikes, utility,
+  emergency, boats, aircraft, trailers), a search by name, favourites, a random one, and
+  *Monter dedans* to sit in the new vehicle. The game's unnamed models are listed too.
+- **World:** a time-of-day slider, morning / noon / evening / night, freeze time, 13 weathers,
+  game speed, traffic, police and trains, gravity, clear the area.
+- **Teleport:** to the map waypoint, places, **your own bookmarks** (kept between games),
+  **undo** the last teleport, forward, up, down to the ground.
+- **Peds:** passers-by density, fleeing peds, spawn a copy of you, Jason, Lucia or Mandy,
+  **bodyguards** (1 to 5 at a time, armed, in your group), dismiss them.
+- **Camera and screen:** free camera and its field of view (experimental), steady camera,
+  **clean recording** (hides the menu, notifications and the FPS line; F2 brings them back),
+  an **info widget** at the top right (FPS, position, speed, game time).
+- **Menu settings:** theme (auto, Fatality, Ocean, Sunset, Christmas), snow, hotkeys.
 
-The menu's labels are in French. Lines shown greyed out ("BIENTOT", soon) do nothing yet.
-Every action calls the game's own script functions locally: **single player only**, nothing is
-sent over the network and the save is not edited.
+Badges: **NEW** for what came with version 2, **EXP** for what works but is not checked
+everywhere yet, **SOON** (greyed out) for what does nothing yet. The theme, snow, widget,
+favourites, hotkeys and bookmarks are kept in `modmenu.ini` in `%LOCALAPPDATA%\Fatality` (or
+`FATALITY_HOME`). The menu's labels are in French. Every action calls the game's own script
+functions locally: **single player only**, nothing is sent over the network and the save is not
+edited. `FATALITY_MOD_MENU_BLEND=0` draws the menu without see-through (a plain copy).
+The menu's letters are made during the loading screens, so opening it does not stall a frame;
+shown, it costs about 0.1 ms a frame (the page is read again only when it changes). Hidden, it
+draws nothing; a small thread still reads F2, the numeric keypad and the pad (an empty pad slot
+is looked at every 2 s only). The keys and the pad only work while the game's window is in
+front, and a key that closes the menu is kept from the game until it is let go.
 
 ## Gallery
 
@@ -148,9 +176,11 @@ Almost all the long hitches (frames over 100 ms) are gone.
 
 ## What's new
 
-- **Christmas update: the F2 mod menu** (`FATALITY_MOD_MENU=1`, single player): god mode,
-  heal, never wanted, noclip, teleports, vehicle repair and spawning, infinite ammo, time,
-  weather and slow motion. See [Christmas update](#christmas-update-mod-menu).
+- **Christmas update: the F2 mod menu, version 2** (`FATALITY_MOD_MENU=1`, single player): a
+  new see-through, animated menu with a Christmas theme, notifications, search, favourites and
+  hotkeys; a vehicle spawner by family, bodyguards, a time-of-day slider, teleport bookmarks
+  and undo, free camera, clean recording and an info widget. See
+  [Christmas update](#christmas-update-mod-menu).
 - **Based on VIctory-Neo.** Fatality now follows [KyleS98/VIctory-Neo](https://github.com/KyleS98/VIctory-Neo),
   which brings together the best VIctory forks: the full world on NVIDIA, DLSS and frame
   generation, faster shader translation, and the world no longer stalls for 30 s on NVIDIA drivers.

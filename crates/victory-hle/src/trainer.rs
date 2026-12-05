@@ -4,157 +4,240 @@
 //! The natives are known by their handler's hash in build 1.0.2.1 (PE timestamp 1794606036).
 //! Their roles come from our own trace and tests and from the NativeDB of
 //! github.com/modpapi/scripthook-vi (`nativedb/db/1794606036/natives.json`, CC BY 4.0), which
-//! names handlers by their place in the code and their argument layout; see
-//! `scratchpad\faces-notes\42-modmenu.md`. A line whose natives are not known yet is shown
-//! greyed out ("BIENTOT") and does nothing. Nothing here goes to the network or writes the
-//! save itself.
+//! names handlers by their place in the code and their argument layout; see `natives.rs`. A
+//! line whose natives are not known yet is shown greyed out (SOON) and does nothing. Nothing
+//! here goes to the network or writes the save itself.
+//!
+//! Menu v2 (December 2026): the pages, toggles and spawners of Fatality-Neo's trainer (our own
+//! code), written again for the new drawing (switches, sliders, hints, badges, notices), plus
+//! the vehicle spawner by family with search and favourites, bodyguards, the free camera and
+//! its field of view, a time-of-day slider, teleport bookmarks and undo, an info widget, a
+//! search over every page, favourites and numeric keypad hotkeys, all kept in the menu's
+//! settings file (`modmenu.ini` in the Fatality home folder). What other projects gave is
+//! credited where it is used:
+//! - modpapi/scripthook-vi (GPL-3.0-or-later; NativeDB and name tables CC BY 4.0): native
+//!   arguments (weather form, collections, vehicle natives), vehicle and loadout names;
+//! - 0x000NULL/vicehook (MIT, Copyright (c) 2026 Ethan Aldrich; licence text in CREDITS.md):
+//!   values and names, no code: weather names, super jump, explosive bullets / one-shot kills,
+//!   never wanted, densities, world toggles;
+//! - oakboat/gta6master (MIT): the role of the unnamed fuel native;
+//! - viper-community/viper and tsuremen2/MandyMenu (GPL-3.0-or-later): story character keys;
+//! - edupode/Xbox-game-trainer (GPL-3.0-or-later; "Xbox Game Trainer by edupode —
+//!   https://github.com/edupode/Xbox-game-trainer"): bodyguards (collection + group), places;
+//! - yrndeen/ghst-trainer, Keel62155/VIctoryTrainer, RomanFama592/victory-probe-mod
+//!   (GPL-3.0-or-later): fuel refill, drunk / no gravity natives, places.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+mod data;
+pub mod natives;
+mod pages;
+mod vehicle_names;
 
-use victory_gpu::modmenu_api::{Model, Row, set_model};
+pub use natives as n;
 
-use crate::script_hook::{TICK_ON, call, natives, pack, run_on_script_thread, set_tick};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// The natives used, by their hash in build 1.0.2.1. Argument cells as the handler reads them:
-/// an entity and a vector take two cells each.
-pub mod n {
-    /// () -> ped
-    pub const PLAYER_PED_ID: u64 = 0x6471f11ff69d8a77;
-    /// (entity, alive) -> vector
-    pub const GET_ENTITY_COORDS: u64 = 0x6c660bb25792a0f9;
-    /// (entity, vector, x, y, z, clear area, float)
-    pub const SET_ENTITY_COORDS: u64 = 0xf9f5fd94f97bc258;
-    /// (entity, vector, x, y, z, float)
-    pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53e25c7adc65ccae;
-    /// (entity) -> float degrees
-    pub const GET_ENTITY_HEADING: u64 = 0x91d0aaf83dcf226a;
-    /// (entity, toggle)
-    pub const SET_ENTITY_INVINCIBLE: u64 = 0x3bd903475a3c78c9;
-    /// (entity, toggle)
-    pub const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46f179e0f2f92add;
-    /// (entity, p1) -> int
-    pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92e8f3c3ea28a89f;
-    /// (entity) -> int
-    pub const GET_ENTITY_HEALTH: u64 = 0x158c3f087dc97878;
-    /// (entity, health, killer entity, b3, b4)
-    pub const SET_ENTITY_HEALTH: u64 = 0x742054ea53d89812;
-    /// (entity, toggle)
-    pub const FREEZE_ENTITY_POSITION: u64 = 0x294e68ab82610485;
-    /// (entity, b1, toggle, keep physics)
-    pub const SET_ENTITY_COLLISION: u64 = 0xf6bac47309907df6;
-    /// (ped)
-    pub const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6d738559b1b46693;
-    /// (max level)
-    pub const SET_MAX_WANTED_LEVEL: u64 = 0x11dc91e6d75b42d3;
-    /// (ped, toggle)
-    pub const SET_POLICE_IGNORE_PLAYER: u64 = 0x3cdc5451252f7504;
-    /// (ped, toggle)
-    pub const SET_PED_INFINITE_AMMO_CLIP: u64 = 0x494358be0455e1f9;
-    /// (ped) -> bool
-    pub const REFILL_AMMO_IN_CURRENT_PED_WEAPON: u64 = 0x543faa0bf5d54848;
-    /// (ped, last) -> vehicle
-    pub const GET_VEHICLE_PED_IS_USING: u64 = 0xe5d157829f6b52fe;
-    /// (vehicle)
-    pub const SET_VEHICLE_FIXED: u64 = 0x562e51a9867eed7d;
-    /// () -> bool
-    pub const IS_WAYPOINT_ACTIVE: u64 = 0x3954a11bdfd4e440;
-    /// () -> vector
-    pub const GET_WAYPOINT_COORDS: u64 = 0x3c0878c4d64cf2f8;
-    /// (vector, *float z, *normal) -> bool
-    pub const GET_GROUND_Z_AND_NORMAL: u64 = 0x9ce61954d5d63565;
-    /// (hour, minute, second, b)
-    pub const SET_CLOCK_TIME: u64 = 0x04d21127c5ad3a60;
-    /// (weather hash, b, b, b, transition seconds, b, b)
-    pub const SET_WEATHER_TYPE: u64 = 0x01f6a4a5a6e8b0e5;
-    /// (int rotation order) -> vector
-    pub const GET_GAMEPLAY_CAM_ROT: u64 = 0xa7d6a859fdad2d4a;
-    /// (ped, index 0..5) -> float: the ped's vitals (health and the other pools)
-    pub const VI_GET_PED_VITAL_MAX: u64 = 0x9b2b5774602469a3;
-    /// (ped, float value, index)
-    pub const VI_SET_PED_VITAL: u64 = 0xc3357af4a6e5dec9;
-    /// (b, b): the game picks a weather type
-    pub const SET_RANDOM_WEATHER_TYPE: u64 = 0x1354c38d91a58041;
-    /// () -> weather type hash
-    pub const GET_NEXT_WEATHER_TYPE: u64 = 0x09d5557caefde2c9;
-    /// (float scale)
-    pub const SET_TIME_SCALE: u64 = 0xaf7ab7a9697d509f;
-    /// (ped)
-    pub const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x5a5ba7e8701dd98a;
-}
+use victory_gpu::modmenu_api::{self as api, Kind, Model, Row, Tone, set_model};
+
+use crate::script_hook::{TICK_ON, call, f, natives as hooked, now_ms_pub, pack, run_on_script_thread, set_frame_tick, set_tick};
 
 fn known(hash: u64) -> bool {
-    hash != 0 && natives().and_then(|n| n.handler(hash)).is_some()
+    hash != 0 && hooked().and_then(|n| n.handler(hash)).is_some()
 }
 
 /// What the menu shares with the actions it starts.
 #[derive(Default)]
 struct State {
     note: String,
-    saved: Option<(f32, f32, f32)>,
     /// The title's vehicle models (64-bit keys), boats marked, read from its vehicle table.
     models: Vec<(u64, bool)>,
 }
 
-static GOD: AtomicBool = AtomicBool::new(false);
-static NOCLIP: AtomicBool = AtomicBool::new(false);
-static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
-static AMMO: AtomicBool = AtomicBool::new(false);
-static SLOW: AtomicBool = AtomicBool::new(false);
+type St = Arc<Mutex<State>>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// A page of the menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Page {
     Main,
     Player,
-    Teleport,
-    Vehicles,
     Weapons,
+    Vehicles,
+    Spawner,
+    /// A family of vehicles (`data::FAMILIES`).
+    Family(u8),
+    VehicleSearch,
+    GameModels,
     World,
-    Money,
-    Missions,
+    Teleport,
+    Places,
+    Bookmarks,
+    Peds,
+    Camera,
+    Settings,
+    Hotkeys,
+    Favourites,
+    Misc,
+    Search,
 }
 
-/// Times of day: label, hour.
-const TIMES: [(&str, u64); 4] = [("MATIN (8 H)", 8), ("MIDI (12 H)", 12), ("SOIR (19 H)", 19), ("NUIT (0 H)", 0)];
-/// Weather types: GTA V's names do not hash to GTA VI's types (run r4: EXTRASUNNY, RAIN...
-/// changed nothing); these two hashes are types the game itself picked at random in run r4,
-/// names unknown. SET_WEATHER_TYPE took 0x631a746f (read back as the next type).
-const WEATHERS: [(&str, u32); 2] = [("TYPE A (0X631A746F)", 0x631a_746f), ("TYPE B (0X57F53C65)", 0x57f5_3c65)];
-
-struct Trainer {
-    page: Page,
-    stack: Vec<(Page, usize)>,
-    cursor: Option<usize>,
-    state: Arc<Mutex<State>>,
+/// The pages the search and the hotkeys look through.
+fn searched_pages() -> Vec<Page> {
+    let mut v = vec![Page::Player, Page::Weapons, Page::Vehicles, Page::Spawner, Page::World, Page::Teleport, Page::Places, Page::Bookmarks, Page::Peds, Page::Camera, Page::Settings, Page::Misc];
+    v.extend((0..data::FAMILIES.len() as u8).map(Page::Family));
+    v
 }
 
-fn note(state: &Arc<Mutex<State>>, text: impl Into<String>) {
-    state.lock().unwrap_or_else(|e| e.into_inner()).note = text.into();
+impl Page {
+    fn title(self) -> String {
+        match self {
+            Page::Main => "Accueil".into(),
+            Page::Player => "Joueur".into(),
+            Page::Weapons => "Armes".into(),
+            Page::Vehicles => "Véhicules".into(),
+            Page::Spawner => "Faire apparaître".into(),
+            Page::Family(i) => data::FAMILIES.get(usize::from(i)).copied().unwrap_or("?").into(),
+            Page::VehicleSearch => "Chercher un véhicule".into(),
+            Page::GameModels => "Modèles du jeu".into(),
+            Page::World => "Monde".into(),
+            Page::Teleport => "Téléportation".into(),
+            Page::Places => "Lieux".into(),
+            Page::Bookmarks => "Mes repères".into(),
+            Page::Peds => "PNJ et gardes du corps".into(),
+            Page::Camera => "Caméra et écran".into(),
+            Page::Settings => "Réglages du menu".into(),
+            Page::Hotkeys => "Touches rapides".into(),
+            Page::Favourites => "Mes favoris".into(),
+            Page::Misc => "Divers".into(),
+            Page::Search => "Recherche".into(),
+        }
+    }
+    /// The page's name in the settings file.
+    fn id(self) -> String {
+        match self {
+            Page::Family(i) => format!("family{i}"),
+            p => format!("{p:?}").to_lowercase(),
+        }
+    }
+    fn from_id(id: &str) -> Option<Page> {
+        if let Some(i) = id.strip_prefix("family") {
+            return i.parse::<u8>().ok().filter(|&i| usize::from(i) < data::FAMILIES.len()).map(Page::Family);
+        }
+        searched_pages().into_iter().chain([Page::Main]).find(|p| p.id() == id)
+    }
+}
+
+/// A line of the menu by where it is: its page and its label.
+type Spot = (Page, String);
+
+/// A spot as a key of the settings file: `<page>|<label>`, the label's `%`, `=` and line
+/// breaks written `%25`, `%3D`, `%0A`, `%0D` (a key keeps none of them).
+fn spot_key((page, label): &Spot) -> String {
+    format!("{}|{}", page.id(), label.replace('%', "%25").replace('=', "%3D").replace('\n', "%0A").replace('\r', "%0D"))
+}
+
+fn spot_from(key: &str) -> Option<Spot> {
+    let (page, label) = key.split_once('|')?;
+    let label = label.replace("%0D", "\r").replace("%0A", "\n").replace("%3D", "=").replace("%25", "%");
+    Some((Page::from_id(page)?, label))
+}
+
+/// Bumped when what the pages show changes by an action, a notice or a job's end (the menu then
+/// reads the page again; see [`Trainer::revision`]).
+static REV: AtomicU64 = AtomicU64::new(1);
+
+fn changed() {
+    REV.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What a notice says and how it looks.
+fn tell(state: &St, text: impl Into<String>, tone: Tone) {
+    let text = text.into();
+    tracing::info!(note = %text, "trainer");
+    api::toast(text.clone(), tone);
+    state.lock().unwrap_or_else(|e| e.into_inner()).note = text;
+    changed();
+}
+
+/// Something done.
+fn note(state: &St, text: impl Into<String>) {
+    tell(state, text, Tone::Ok);
+}
+
+/// Something not done (and why).
+fn warn(state: &St, text: impl Into<String>) {
+    tell(state, text, Tone::Warn);
 }
 
 /// The player's ped.
 ///
 /// # Safety
 /// On a script thread between natives.
-unsafe fn ped() -> [u64; 2] {
+pub(crate) unsafe fn ped() -> [u64; 2] {
     // SAFETY: as the caller promises.
     let r = unsafe { call(n::PLAYER_PED_ID, &[]) }.unwrap_or_default();
     [r[0], r[1]]
 }
 
-fn unpack3(r: [u64; 4]) -> (f32, f32, f32) {
+pub(crate) fn unpack3(r: [u64; 4]) -> (f32, f32, f32) {
     (f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32))
+}
+
+fn is_none(e: [u64; 2]) -> bool {
+    e[0] == 0 && e[1] == 0
+}
+
+/// An entity's position.
+///
+/// # Safety
+/// On a script thread between natives.
+unsafe fn coords(e: [u64; 2]) -> (f32, f32, f32) {
+    // SAFETY: as the caller promises.
+    unpack3(unsafe { call(n::GET_ENTITY_COORDS, &[e[0], e[1], 0]) }.unwrap_or_default())
 }
 
 /// The player's position.
 ///
 /// # Safety
 /// On a script thread between natives.
-unsafe fn position() -> (f32, f32, f32) {
+pub(crate) unsafe fn position() -> (f32, f32, f32) {
+    // SAFETY: as the caller promises.
+    unsafe { coords(ped()) }
+}
+
+/// The vehicle the player is in (or uses).
+///
+/// # Safety
+/// On a script thread between natives.
+unsafe fn vehicle() -> Option<[u64; 2]> {
     // SAFETY: as the caller promises.
     unsafe {
         let p = ped();
-        unpack3(call(n::GET_ENTITY_COORDS, &[p[0], p[1], 0]).unwrap_or_default())
+        let v = call(n::GET_VEHICLE_PED_IS_USING, &[p[0], p[1], 0]).unwrap_or_default();
+        let v = [v[0], v[1]];
+        (!is_none(v)).then_some(v)
+    }
+}
+
+/// Where the player was before each teleport of the menu (the last 20).
+static UNDO: Mutex<Vec<(f32, f32, f32)>> = Mutex::new(Vec::new());
+
+/// Puts the player (or the vehicle it drives) at (x, y, z); where it was is kept for undo.
+///
+/// # Safety
+/// On a script thread between natives.
+pub(crate) unsafe fn teleport(x: f32, y: f32, z: f32) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let here = position();
+        if here.0.is_finite() && here.1.is_finite() && here.2.is_finite() {
+            let mut undo = UNDO.lock().unwrap_or_else(|e| e.into_inner());
+            if undo.len() >= 20 {
+                undo.remove(0);
+            }
+            undo.push(here);
+        }
+        put(x, y, z);
     }
 }
 
@@ -162,13 +245,29 @@ unsafe fn position() -> (f32, f32, f32) {
 ///
 /// # Safety
 /// On a script thread between natives.
-unsafe fn teleport(x: f32, y: f32, z: f32) {
+unsafe fn put(x: f32, y: f32, z: f32) {
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        tracing::warn!(x, y, z, "trainer: a place that is not a number; not gone to");
+        return;
+    }
     // SAFETY: as the caller promises.
     unsafe {
-        let p = ped();
-        let v = call(n::GET_VEHICLE_PED_IS_USING, &[p[0], p[1], 0]).unwrap_or_default();
-        let who = if v[0] != 0 || v[1] != 0 { [v[0], v[1]] } else { p };
+        let who = vehicle().unwrap_or_else(|| ped());
         call(n::SET_ENTITY_COORDS, &[who[0], who[1], pack(x, y), pack(z, 0.0), 0, 0, 0, 1, 0]);
+    }
+}
+
+/// Teleports to (x, y) on the ground when it is loaded (`z` when it is not 0, else 150 m up).
+///
+/// # Safety
+/// On a script thread between natives.
+unsafe fn teleport_ground(x: f32, y: f32, z: f32) -> f32 {
+    // SAFETY: as the caller promises.
+    unsafe {
+        call(n::REQUEST_COLLISION_AT_COORD, &[pack(x, y), pack(if z != 0.0 { z } else { 100.0 }, 0.0)]);
+        let to = if z != 0.0 { z + 0.5 } else { ground(x, y).map_or(150.0, |g| g + 1.0) };
+        teleport(x, y, to);
+        to
     }
 }
 
@@ -191,11 +290,24 @@ unsafe fn heading() -> f32 {
     }
 }
 
+/// A point `d` metres ahead of the player, along the camera.
+///
+/// # Safety
+/// On a script thread between natives.
+unsafe fn ahead(d: f32) -> (f32, f32, f32) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let (x, y, z) = position();
+        let h = heading();
+        (x - d * h.sin(), y + d * h.cos(), z)
+    }
+}
+
 /// The ground's height under (x, y), looked for from high up; `None` where nothing is loaded.
 ///
 /// # Safety
 /// On a script thread between natives.
-unsafe fn ground(x: f32, y: f32) -> Option<f32> {
+pub(crate) unsafe fn ground(x: f32, y: f32) -> Option<f32> {
     for from in [1000.0f32, 500.0, 200.0, 100.0, 50.0] {
         let mut z = [0u64; 2];
         let mut normal = [0u64; 4];
@@ -211,348 +323,534 @@ unsafe fn ground(x: f32, y: f32) -> Option<f32> {
     None
 }
 
-fn soon(label: &str) -> Row {
-    Row::off(label, "BIENTOT")
+/// The first result as a boolean.
+///
+/// # Safety
+/// On a script thread between natives.
+unsafe fn truth(hash: u64, args: &[u64]) -> bool {
+    // SAFETY: as the caller promises.
+    unsafe { call(hash, args) }.is_some_and(|r| r[0] & 0xff != 0)
 }
 
 fn toggle(on: bool) -> &'static str {
     if on { "ON" } else { "OFF" }
 }
 
-fn row(label: &str, value: &str, needs: &[u64]) -> Row {
-    if needs.iter().all(|&h| known(h)) { Row::new(label, value) } else { soon(label) }
+type Act = Box<dyn FnOnce(&mut Trainer)>;
+type Step = Box<dyn FnOnce(&mut Trainer, i32)>;
+
+/// A line of a page and what Enter (and Left / Right) do on it.
+struct Item {
+    row: Row,
+    act: Option<Act>,
+    step: Option<Step>,
+}
+
+impl Item {
+    fn new(label: impl Into<String>, value: impl Into<String>, needs: &[u64], act: impl FnOnce(&mut Trainer) + 'static) -> Item {
+        if needs.iter().all(|&h| known(h)) {
+            Item { row: Row::new(label, value), act: Some(Box::new(act)), step: None }
+        } else {
+            soon(label)
+        }
+    }
+    fn hint(mut self, hint: impl Into<String>) -> Item {
+        self.row.hint = hint.into();
+        self
+    }
+    fn badge(mut self, badge: api::Badge) -> Item {
+        if !self.row.disabled {
+            self.row.badge = badge;
+        }
+        self
+    }
+    fn kind(mut self, kind: Kind) -> Item {
+        if !self.row.disabled {
+            self.row.kind = kind;
+        }
+        self
+    }
+}
+
+/// A line that does nothing yet: its natives are not known (or not checked) in this build.
+fn soon(label: impl Into<String>) -> Item {
+    Item { row: Row::off(label, ""), act: None, step: None }
+}
+
+/// A sub-page.
+fn link(label: impl Into<String>, page: Page) -> Item {
+    Item { row: Row::new(label, ">"), act: Some(Box::new(move |t: &mut Trainer| t.go(page))), step: None }
+}
+
+/// An action run on a script thread.
+fn action(label: impl Into<String>, needs: &[u64], job: impl FnOnce(&St) + Send + 'static) -> Item {
+    Item::new(label, "", needs, move |t| t.job(job))
+}
+
+/// An action on the player's vehicle.
+fn on_vehicle(label: &str, needs: &[u64], job: unsafe fn([u64; 2]) -> &'static str) -> Item {
+    let mut needs = needs.to_vec();
+    needs.push(n::GET_VEHICLE_PED_IS_USING);
+    action(label, &needs, move |s| {
+        // SAFETY: run on a script thread between natives.
+        match unsafe { vehicle() } {
+            Some(v) => note(s, unsafe { job(v) }),
+            None => warn(s, "Vous n'êtes pas dans un véhicule"),
+        }
+    })
+}
+
+/// A toggle: `apply(on)` runs on a script thread when it changes; the ticks keep it applied.
+fn switch(label: &str, flag: &'static AtomicBool, needs: &[u64], apply: unsafe fn(bool) -> &'static str) -> Item {
+    let on = flag.load(Ordering::Relaxed);
+    Item::new(label, toggle(on), needs, move |t| {
+        let on = !flag.load(Ordering::Relaxed);
+        flag.store(on, Ordering::Relaxed);
+        update_tick();
+        t.job(move |s| {
+            // SAFETY: run on a script thread between natives.
+            let text = unsafe { apply(on) };
+            tell(s, text, Tone::Info);
+        });
+    })
+    .kind(Kind::Toggle(on))
+}
+
+/// The next place of a choice of `len` values: Enter (`wrap`) goes round, Left and Right stop
+/// at the ends.
+fn next_choice(at: usize, len: usize, d: i32, wrap: bool) -> usize {
+    if len == 0 {
+        return at;
+    }
+    let to = at as i32 + d;
+    if wrap { to.rem_euclid(len as i32) as usize } else { to.clamp(0, len as i32 - 1) as usize }
+}
+
+/// A choice among `len` values, stepped with Left / Right (Enter: next); `apply(index)` runs
+/// on a script thread after each step.
+fn choice(label: &str, at: &'static AtomicUsize, len: usize, shown: String, needs: &[u64], apply: unsafe fn(usize) -> String) -> Item {
+    let go = move |t: &mut Trainer, d: i32, wrap: bool| {
+        let i = next_choice(at.load(Ordering::Relaxed), len, d, wrap);
+        at.store(i, Ordering::Relaxed);
+        update_tick();
+        t.job(move |s| {
+            // SAFETY: run on a script thread between natives.
+            let text = unsafe { apply(i) };
+            tell(s, text, Tone::Info);
+        });
+    };
+    let mut item = Item::new(label, shown, needs, move |t| go(t, 1, true)).kind(Kind::Choice);
+    if item.act.is_some() {
+        item.step = Some(Box::new(move |t: &mut Trainer, d: i32| go(t, d, false)));
+    }
+    item
+}
+
+/// A choice drawn as a slider (its place along the track).
+fn slider(label: &str, at: &'static AtomicUsize, len: usize, shown: String, needs: &[u64], apply: unsafe fn(usize) -> String) -> Item {
+    let place = at.load(Ordering::Relaxed) as f32 / (len.max(2) - 1) as f32;
+    choice(label, at, len, shown, needs, apply).kind(Kind::Slider(place))
+}
+
+/// A choice made on the menu's side only (no native): `apply(index)` runs at once.
+fn local_choice(label: &str, at: usize, values: Vec<String>, apply: fn(usize) -> String) -> Item {
+    let len = values.len();
+    let shown = values.get(at).cloned().unwrap_or_default();
+    let go = move |t: &mut Trainer, d: i32, wrap: bool| {
+        let i = next_choice(at, len, d, wrap);
+        let text = apply(i);
+        tell(&t.state, text, Tone::Info);
+    };
+    Item { row: Row::new(label, shown).kind(Kind::Choice), act: Some(Box::new(move |t| go(t, 1, true))), step: Some(Box::new(move |t, d| go(t, d, false))) }
+}
+
+/// A switch on the menu's side only (no native).
+fn local_switch(label: &str, flag: &'static AtomicBool, apply: fn(bool) -> String) -> Item {
+    let on = flag.load(Ordering::Relaxed);
+    Item {
+        row: Row::new(label, toggle(on)).kind(Kind::Toggle(on)),
+        act: Some(Box::new(move |t: &mut Trainer| {
+            let on = !flag.load(Ordering::Relaxed);
+            flag.store(on, Ordering::Relaxed);
+            update_tick();
+            let text = apply(on);
+            tell(&t.state, text, Tone::Info);
+        })),
+        step: None,
+    }
+}
+
+/// A vehicle model the spawner offers.
+struct Vehicle {
+    key: u64,
+    model: &'static str,
+    name: String,
+    family: usize,
+}
+
+/// The vehicles with a name (`vehicle_names.rs`), by name.
+fn vehicles() -> &'static [Vehicle] {
+    static LIST: OnceLock<Vec<Vehicle>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut v: Vec<Vehicle> = vehicle_names::VEHICLE_NAMES
+            .iter()
+            .filter(|e| data::spawnable(e.1))
+            .map(|&(key, model, name)| Vehicle { key, model, name: data::shown_name(model, name), family: data::family(model) })
+            .collect();
+        // The same shown name twice: the model name tells them apart.
+        let names: Vec<String> = v.iter().map(|e| e.name.clone()).collect();
+        for (i, e) in v.iter_mut().enumerate() {
+            if names.iter().enumerate().any(|(j, n)| j != i && *n == e.name) {
+                e.name = format!("{} ({})", e.name, e.model);
+            }
+        }
+        v.sort_by_cached_key(|e| sort_key(&e.name));
+        v
+    })
+}
+
+/// A vehicle's place in the lists: its name without a leading model year ('85 ...).
+fn sort_key(name: &str) -> String {
+    let rest = name.strip_prefix('\u{27}').filter(|r| r.len() > 3 && r.as_bytes()[..2].iter().all(u8::is_ascii_digit) && r.as_bytes()[2] == b' ').map_or(name, |r| &r[3..]);
+    api::fold(rest)
+}
+
+/// A vehicle model's name when known.
+fn vehicle_label(key: u64, n: usize) -> String {
+    match vehicles().iter().find(|v| v.key == key) {
+        Some(v) => v.name.clone(),
+        None if n == 0 => format!("Modèle {:04X}", key >> 48),
+        None => format!("Modèle {n:03}"),
+    }
+}
+
+/// The user's teleport bookmarks: name, x, y, z (kept in the settings as `bookmark.<n>`).
+static BOOKMARKS: Mutex<Vec<(String, f32, f32, f32)>> = Mutex::new(Vec::new());
+
+fn load_bookmarks() {
+    // The settings are let go before the bookmarks are taken (saving takes them the other way).
+    let mut list: Vec<(u32, (String, f32, f32, f32))> = api::settings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .with_prefix("bookmark.")
+        .filter_map(|(k, v)| {
+            let n = k.parse::<u32>().ok()?;
+            Some((n, parse_bookmark(v)?))
+        })
+        .collect();
+    list.sort_by_key(|e| e.0);
+    *BOOKMARKS.lock().unwrap_or_else(|e| e.into_inner()) = list.into_iter().map(|e| e.1).collect();
+}
+
+fn parse_bookmark(v: &str) -> Option<(String, f32, f32, f32)> {
+    let mut parts = v.split(';').map(str::trim);
+    let name = parts.next()?.to_owned();
+    let mut num = || parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite());
+    let (x, y, z) = (num()?, num()?, num()?);
+    (!name.is_empty()).then_some((name, x, y, z))
+}
+
+/// Writes the bookmarks back (all of them: their numbers follow their order).
+fn save_bookmarks(list: &[(String, f32, f32, f32)], before: usize) {
+    for (i, (name, x, y, z)) in list.iter().enumerate() {
+        api::save_setting(&format!("bookmark.{}", i + 1), Some(format!("{};{x:.2};{y:.2};{z:.2}", name.replace(';', ","))));
+    }
+    for i in list.len()..before {
+        api::save_setting(&format!("bookmark.{}", i + 1), None);
+    }
+}
+
+/// The game's clock as last read: minutes of the day + 1 (0: not read yet).
+static CLOCK: AtomicU32 = AtomicU32::new(0);
+
+fn clock_text() -> String {
+    match CLOCK.load(Ordering::Relaxed) {
+        0 => "--:--".into(),
+        m => format!("{:02}:{:02}", (m - 1) / 60, (m - 1) % 60),
+    }
+}
+
+/// Reads the game's clock into [`CLOCK`].
+///
+/// # Safety
+/// On a script thread between natives.
+unsafe fn read_clock() -> (u64, u64) {
+    // SAFETY: as the caller promises.
+    let (h, m) = unsafe { (u64::from(call(n::GET_CLOCK_HOURS, &[]).unwrap_or_default()[0] as u32) % 24, u64::from(call(n::GET_CLOCK_MINUTES, &[]).unwrap_or_default()[0] as u32) % 60) };
+    CLOCK.store((h * 60 + m + 1) as u32, Ordering::Relaxed);
+    (h, m)
+}
+
+struct Trainer {
+    page: Page,
+    stack: Vec<(Page, usize)>,
+    cursor: Option<usize>,
+    state: St,
+    /// What was typed on the search pages.
+    query: String,
+    /// The search's results (their spots), made when the query changes.
+    found: Vec<Spot>,
+    /// Favourite lines (`fav.<page>|<label>`).
+    favs: Vec<Spot>,
+    /// Numeric keypad hotkeys (`hotkey.<n>`).
+    hotkeys: HashMap<u8, Spot>,
 }
 
 impl Trainer {
-    fn go(&mut self, page: Page, at: usize) {
-        self.stack.push((self.page, at));
+    fn new(state: St) -> Trainer {
+        let s = api::settings().lock().unwrap_or_else(|e| e.into_inner());
+        let favs = s.with_prefix("fav.").filter(|(_, v)| *v == "1").filter_map(|(k, _)| spot_from(k)).collect();
+        let hotkeys = s.with_prefix("hotkey.").filter_map(|(k, v)| Some((k.parse::<u8>().ok().filter(|k| (1..=9).contains(k))?, spot_from(v)?))).collect();
+        drop(s);
+        Trainer { page: Page::Main, stack: Vec::new(), cursor: None, state, query: String::new(), found: Vec::new(), favs, hotkeys }
+    }
+
+    fn go(&mut self, page: Page) {
+        self.stack.push((self.page, self.cursor.unwrap_or(0)));
         self.page = page;
         self.cursor = Some(0);
+        if matches!(page, Page::Search | Page::VehicleSearch) {
+            self.query.clear();
+            self.find();
+        }
+        if page == Page::World && hooked().is_some() {
+            // SAFETY: run on a script thread between natives.
+            run_on_script_thread(|| unsafe {
+                read_clock();
+            });
+        }
     }
-    fn job(&self, f: impl FnOnce(&Arc<Mutex<State>>) + Send + 'static) {
+
+    fn job(&self, f: impl FnOnce(&St) + Send + 'static) {
         let state = self.state.clone();
-        if natives().is_none() {
-            note(&self.state, "LES NATIVES DU JEU NE SONT PAS ACCROCHEES");
+        if hooked().is_none() {
+            warn(&self.state, "Les natives du jeu ne sont pas accrochées");
             return;
         }
-        note(&self.state, "...");
         run_on_script_thread(move || f(&state));
+    }
+
+    /// The lines of `page`, with their favourite stars.
+    fn items(&self, page: Page) -> Vec<Item> {
+        let mut v = self.items_of(page);
+        if !matches!(page, Page::Search | Page::Favourites | Page::Hotkeys | Page::VehicleSearch) {
+            for it in &mut v {
+                it.row.fav = self.favs.iter().any(|(p, l)| *p == page && *l == it.row.label);
+            }
+        }
+        v
+    }
+
+    /// The item at a spot.
+    fn item_at(&self, spot: &Spot) -> Option<Item> {
+        let mut items = self.items(spot.0);
+        let i = items.iter().position(|it| it.row.label == spot.1)?;
+        Some(items.swap_remove(i))
+    }
+
+    /// The spot of line `i` of this page (on the search and favourite pages: the line found).
+    fn spot(&self, i: usize) -> Option<Spot> {
+        match self.page {
+            Page::Search | Page::VehicleSearch => i.checked_sub(1).and_then(|k| self.found.get(k).cloned()),
+            Page::Favourites => self.favs.get(i).cloned(),
+            // Its lines are numbered as the game's table is read: not kept between games.
+            Page::Hotkeys | Page::GameModels => None,
+            page => {
+                let rows = self.items(page);
+                let row = &rows.get(i)?.row;
+                (!row.disabled && row.value != ">").then(|| (page, row.label.clone()))
+            }
+        }
+    }
+
+    /// The search's results for [`Trainer::query`].
+    fn find(&mut self) {
+        let q = self.query.trim().to_owned();
+        let pages = if self.page == Page::VehicleSearch { (0..data::FAMILIES.len() as u8).map(Page::Family).collect() } else { searched_pages() };
+        let mut hits: Vec<(u32, Spot)> = Vec::new();
+        for page in pages {
+            for it in self.items_of(page) {
+                if it.row.disabled && q.is_empty() || it.row.value == ">" {
+                    continue;
+                }
+                let score = if q.is_empty() { Some(0) } else { api::score(&it.row.label, &q).or_else(|| api::score(&it.row.hint, &q).map(|s| s + 500)) };
+                if let Some(s) = score {
+                    hits.push((s, (page, it.row.label)));
+                }
+            }
+        }
+        hits.sort_by_cached_key(|h| (h.0, api::fold(&h.1.1)));
+        if q.is_empty() && self.page == Page::Search {
+            hits.clear();
+        }
+        self.found = hits.into_iter().take(80).map(|h| h.1).collect();
+    }
+
+    /// The rows standing for spots elsewhere (search, favourites): their own row, the page
+    /// they are on as the hint.
+    fn spot_rows(&self, spots: &[Spot]) -> Vec<Row> {
+        let mut cache: HashMap<Page, Vec<Item>> = HashMap::new();
+        spots
+            .iter()
+            .map(|(page, label)| {
+                let items = cache.entry(*page).or_insert_with(|| self.items(*page));
+                let mut row = items.iter().find(|it| it.row.label == *label).map_or_else(|| Row::off(label.clone(), ""), |it| it.row.clone());
+                let place = format!("Dans : {}", page.title());
+                row.hint = if row.hint.is_empty() { place } else { format!("{place} · {}", row.hint) };
+                row
+            })
+            .collect()
+    }
+
+    /// Favourites and hotkeys whose page or line is gone (a page renamed, a vehicle renamed)
+    /// are taken out of the settings file.
+    fn forget_lost_lines(&mut self) {
+        let mut labels: HashMap<Page, Vec<String>> = HashMap::new();
+        let mut there = |(page, label): &Spot| labels.entry(*page).or_insert_with(|| self.items_of(*page).into_iter().map(|it| it.row.label).collect()).contains(label);
+        let keys: Vec<(String, Option<Spot>)> = {
+            let s = api::settings().lock().unwrap_or_else(|e| e.into_inner());
+            s.with_prefix("fav.").map(|(k, _)| (format!("fav.{k}"), spot_from(k))).chain(s.with_prefix("hotkey.").map(|(k, v)| (format!("hotkey.{k}"), spot_from(v)))).collect()
+        };
+        let mut keep = |s: &Spot| s.0 != Page::GameModels && there(s);
+        let lost: Vec<String> = keys.into_iter().filter(|(_, spot)| !spot.as_ref().is_some_and(&mut keep)).map(|(k, _)| k).collect();
+        if lost.is_empty() {
+            return;
+        }
+        let favs: Vec<Spot> = self.favs.iter().filter(|s| keep(s)).cloned().collect();
+        let hotkeys: HashMap<u8, Spot> = self.hotkeys.iter().filter(|(_, s)| keep(s)).map(|(k, s)| (*k, s.clone())).collect();
+        tracing::info!(lost = lost.len(), "trainer: favourites and hotkeys of lines that are gone taken out");
+        for k in &lost {
+            api::save_setting(k, None);
+        }
+        self.favs = favs;
+        self.hotkeys = hotkeys;
+    }
+
+    fn run_spot(&mut self, spot: &Spot) -> bool {
+        match self.item_at(spot) {
+            Some(Item { act: Some(act), row, .. }) if !row.disabled => {
+                act(self);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
-const MAIN: [(&str, Page); 7] = [
-    ("JOUEUR", Page::Player),
-    ("TELEPORTATION", Page::Teleport),
-    ("VEHICULES", Page::Vehicles),
-    ("ARMES", Page::Weapons),
-    ("MONDE (HEURE, METEO)", Page::World),
-    ("ARGENT", Page::Money),
-    ("MISSIONS ET HISTOIRE", Page::Missions),
-];
+/// The trainer's per-frame work is wanted (the frame tick: run rate, super jump, aimed shots,
+/// densities, fleeing peds, the free camera).
+static FRAME_ON: AtomicBool = AtomicBool::new(false);
+static FRAME_SET: AtomicBool = AtomicBool::new(false);
+
+/// Turns the ticks on while something needs them.
+fn update_tick() {
+    TICK_ON.store(pages::slow_on(), Ordering::Relaxed);
+    let frame = pages::frame_on();
+    FRAME_ON.store(frame, Ordering::Relaxed);
+    if frame && !FRAME_SET.swap(true, Ordering::Relaxed) {
+        set_frame_tick(|| {
+            if FRAME_ON.load(Ordering::Relaxed) {
+                pages::frame_tick();
+            }
+        });
+    }
+}
 
 impl Model for Trainer {
     fn page(&self) -> String {
-        match self.page {
-            Page::Main => "MENU PRINCIPAL",
-            Page::Player => "JOUEUR",
-            Page::Teleport => "TELEPORTATION",
-            Page::Vehicles => "VEHICULES",
-            Page::Weapons => "ARMES",
-            Page::World => "MONDE",
-            Page::Money => "ARGENT",
-            Page::Missions => "MISSIONS ET HISTOIRE",
-        }
-        .into()
+        self.page.title()
+    }
+
+    fn path(&self) -> Vec<String> {
+        self.stack.iter().map(|(p, _)| p.title()).chain([self.page.title()]).collect()
     }
 
     fn rows(&self) -> Vec<Row> {
-        use n::*;
         match self.page {
-            Page::Main => MAIN.iter().map(|(l, _)| Row::new(*l, ">")).collect(),
-            Page::Player => vec![
-                row("MODE DIEU", toggle(GOD.load(Ordering::Relaxed)), &[SET_ENTITY_INVINCIBLE, SET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH]),
-                row("SOIGNER (SANTE ET VITAUX)", "", &[SET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH]),
-                soon("ARMURE"),
-                row("JAMAIS RECHERCHE", toggle(NEVER_WANTED.load(Ordering::Relaxed)), &[CLEAR_PLAYER_WANTED_LEVEL, SET_MAX_WANTED_LEVEL]),
-                row("NOCLIP (ZQSD, ESPACE, CTRL)", toggle(NOCLIP.load(Ordering::Relaxed)), &[SET_ENTITY_COORDS_NO_OFFSET, FREEZE_ENTITY_POSITION]),
-                row("MA POSITION", "", &[GET_ENTITY_COORDS]),
-            ],
-            Page::Teleport => vec![
-                row("AU POINT DE PASSAGE", "", &[IS_WAYPOINT_ACTIVE, GET_WAYPOINT_COORDS, SET_ENTITY_COORDS]),
-                Row::new("MEMORISER LA POSITION", ""),
-                row("RETOUR A LA POSITION MEMORISEE", "", &[SET_ENTITY_COORDS]),
-                row("AVANCER DE 10 M", "", &[SET_ENTITY_COORDS]),
-                row("MONTER DE 30 M", "", &[SET_ENTITY_COORDS]),
-            ],
-            Page::Vehicles => {
-                let mut v = vec![row("REPARER LE VEHICULE", "", &[GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED])];
-                let can = known(crate::script_hook::ASYNC_VEHICLE);
-                for &(label, _) in &NAMED_VEHICLES {
-                    v.push(if can { Row::new(label, "") } else { soon(label) });
-                }
-                v.push(if can { Row::new("VEHICULE AU HASARD", "") } else { soon("VEHICULE AU HASARD") });
-                let models = self.state.lock().unwrap_or_else(|e| e.into_inner()).models.clone();
-                if models.is_empty() {
-                    v.push(if can { Row::new("LIRE LA LISTE DES MODELES DU JEU", "") } else { soon("LIRE LA LISTE DES MODELES DU JEU") });
-                } else {
-                    let (mut cars, mut boats) = (0, 0);
-                    for (key, boat) in models {
-                        let label = if boat {
-                            boats += 1;
-                            format!("BATEAU {boats:02}")
-                        } else {
-                            cars += 1;
-                            format!("MODELE {cars:03}")
-                        };
-                        v.push(Row::new(label, format!("{:04X}", key >> 48)));
-                    }
+            Page::Search | Page::VehicleSearch => {
+                let mut v = vec![Row::new(if self.page == Page::Search { "Rechercher" } else { "Nom du véhicule" }, self.query.clone()).kind(Kind::Input).hint("Tapez quelques lettres ; Entrée sur un résultat le lance")];
+                v.extend(self.spot_rows(&self.found));
+                if v.len() == 1 && !self.query.is_empty() {
+                    v.push(Row::off("Rien trouvé", "").badge(api::Badge::None));
                 }
                 v
             }
-            Page::Weapons => vec![
-                row("MUNITIONS INFINIES", toggle(AMMO.load(Ordering::Relaxed)), &[SET_PED_INFINITE_AMMO_CLIP]),
-                row("RECHARGER L'ARME EN MAIN", "", &[REFILL_AMMO_IN_CURRENT_PED_WEAPON]),
-                soon("DONNER UNE ARME"),
-                soon("TOUTES LES ARMES"),
-            ],
-            Page::World => {
-                let mut v: Vec<Row> = TIMES.iter().map(|(l, _)| row(l, "", &[SET_CLOCK_TIME])).collect();
-                v.extend(WEATHERS.iter().map(|(l, _)| row(&format!("METEO: {l}"), "", &[SET_WEATHER_TYPE])));
-                v.push(row("METEO ALEATOIRE", "", &[SET_RANDOM_WEATHER_TYPE]));
-                v.push(row("RALENTI", toggle(SLOW.load(Ordering::Relaxed)), &[SET_TIME_SCALE]));
+            Page::Favourites => {
+                let mut v = self.spot_rows(&self.favs);
+                for r in &mut v {
+                    r.fav = true;
+                }
+                if v.is_empty() {
+                    v.push(Row::off("Aucun favori : F (ou Y) sur une ligne l'ajoute", "").badge(api::Badge::None));
+                }
                 v
             }
-            Page::Money => vec![soon("+10 000 $"), soon("+100 000 $"), soon("+1 000 000 $")],
-            Page::Missions => vec![soon("FINIR LA MISSION EN COURS"), soon("FINIR L'HISTOIRE")],
+            Page::Hotkeys => (1..=9u8)
+                .map(|k| {
+                    let (value, hint) = match self.hotkeys.get(&k) {
+                        Some((page, label)) => (label.clone(), format!("Dans : {} · Entrée l'efface", page.title())),
+                        None => ("—".into(), "Pavé numérique : sur une ligne, menu ouvert, la touche la lance ensuite menu fermé".into()),
+                    };
+                    Row::new(format!("Pavé numérique {k}"), value).kind(Kind::Choice).hint(hint)
+                })
+                .collect(),
+            page => self.items(page).into_iter().map(|it| it.row).collect(),
         }
     }
 
     fn activate(&mut self, i: usize) {
+        changed();
         match self.page {
-            Page::Main => {
-                if let Some((_, p)) = MAIN.get(i) {
-                    self.go(*p, i);
+            Page::Search | Page::VehicleSearch | Page::Favourites => {
+                if let Some(spot) = self.spot(i) {
+                    self.run_spot(&spot);
+                    if matches!(self.page, Page::Search | Page::VehicleSearch) {
+                        self.find();
+                    }
                 }
             }
-            Page::Player => match i {
-                0 => {
-                    let on = !GOD.load(Ordering::Relaxed);
-                    GOD.store(on, Ordering::Relaxed);
-                    self.job(move |s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe {
-                            let p = ped();
-                            call(n::SET_ENTITY_INVINCIBLE, &[p[0], p[1], u64::from(on)]);
-                            if on {
-                                heal();
-                            }
-                        }
-                        note(s, if on { "MODE DIEU ACTIVE" } else { "MODE DIEU COUPE" });
-                    });
-                    update_tick();
-                }
-                1 => self.job(|s| {
-                    // SAFETY: run on a script thread between natives.
-                    let (before, after) = unsafe { heal() };
-                    note(s, format!("SANTE {before} -> {after}"));
-                }),
-                3 => {
-                    let on = !NEVER_WANTED.load(Ordering::Relaxed);
-                    NEVER_WANTED.store(on, Ordering::Relaxed);
-                    self.job(move |s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe {
-                            let p = ped();
-                            call(n::CLEAR_PLAYER_WANTED_LEVEL, &[p[0], p[1]]);
-                            call(n::SET_MAX_WANTED_LEVEL, &[if on { 0 } else { 5 }]);
-                            call(n::SET_POLICE_IGNORE_PLAYER, &[p[0], p[1], u64::from(on)]);
-                        }
-                        note(s, if on { "PLUS DE RECHERCHE" } else { "RECHERCHE NORMALE" });
-                    });
-                    update_tick();
-                }
-                4 => {
-                    let on = !NOCLIP.load(Ordering::Relaxed);
-                    NOCLIP.store(on, Ordering::Relaxed);
-                    self.job(move |s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe {
-                            let p = ped();
-                            call(n::FREEZE_ENTITY_POSITION, &[p[0], p[1], u64::from(on)]);
-                            call(n::SET_ENTITY_COLLISION, &[p[0], p[1], u64::from(!on), u64::from(!on), 1]);
-                        }
-                        note(s, if on { "NOCLIP: ZQSD/WASD, ESPACE, CTRL, MAJ" } else { "NOCLIP COUPE" });
-                    });
-                    update_tick();
-                }
-                5 => self.job(|s| {
-                    // SAFETY: run on a script thread between natives.
-                    let p = unsafe { position() };
-                    note(s, format!("X {:.1} Y {:.1} Z {:.1}", p.0, p.1, p.2));
-                }),
-                _ => {}
-            },
-            Page::Teleport => match i {
-                0 => self.job(|s| {
-                    // SAFETY: run on a script thread between natives.
-                    unsafe {
-                        let active = call(n::IS_WAYPOINT_ACTIVE, &[]).unwrap_or_default()[0] & 0xff != 0;
-                        if !active {
-                            note(s, "AUCUN POINT DE PASSAGE SUR LA CARTE");
-                            return;
-                        }
-                        let (x, y, z) = unpack3(call(n::GET_WAYPOINT_COORDS, &[]).unwrap_or_default());
-                        if !(x.is_finite() && y.is_finite()) || (x == 0.0 && y == 0.0) {
-                            note(s, "POINT DE PASSAGE ILLISIBLE");
-                            return;
-                        }
-                        let g = ground(x, y);
-                        let z = g.map_or(if z.is_finite() && z != 0.0 { z + 2.0 } else { 150.0 }, |g| g + 1.0);
-                        teleport(x, y, z);
-                        note(s, format!("TELEPORTE: {x:.0} {y:.0} {z:.0}{}", if g.is_none() { " (SOL INCONNU)" } else { "" }));
-                    }
-                }),
-                1 => self.job(|s| {
-                    // SAFETY: run on a script thread between natives.
-                    let p = unsafe { position() };
-                    let mut st = s.lock().unwrap_or_else(|e| e.into_inner());
-                    st.saved = Some(p);
-                    st.note = format!("MEMORISE: {:.0} {:.0} {:.0}", p.0, p.1, p.2);
-                }),
-                2 => self.job(|s| {
-                    let saved = s.lock().unwrap_or_else(|e| e.into_inner()).saved;
-                    match saved {
-                        Some((x, y, z)) => {
-                            // SAFETY: run on a script thread between natives.
-                            unsafe { teleport(x, y, z) };
-                            note(s, "RETOUR FAIT");
-                        }
-                        None => note(s, "AUCUNE POSITION MEMORISEE"),
-                    }
-                }),
-                3 => self.job(|s| {
-                    // SAFETY: run on a script thread between natives.
-                    unsafe {
-                        let (x, y, z) = position();
-                        let h = heading();
-                        teleport(x - 10.0 * h.sin(), y + 10.0 * h.cos(), z);
-                    }
-                    note(s, "10 M PLUS LOIN");
-                }),
-                4 => self.job(|s| {
-                    // SAFETY: run on a script thread between natives.
-                    unsafe {
-                        let (x, y, z) = position();
-                        teleport(x, y, z + 30.0);
-                    }
-                    note(s, "30 M PLUS HAUT");
-                }),
-                _ => {}
-            },
-            Page::Vehicles => {
-                let named = NAMED_VEHICLES.len();
-                let models = self.state.lock().unwrap_or_else(|e| e.into_inner()).models.clone();
-                if (1..=named).contains(&i) {
-                    let (label, key) = NAMED_VEHICLES[i - 1];
-                    spawn(&self.state, label.to_owned(), key);
-                } else if i == named + 1 {
-                    if models.is_empty() {
-                        note(&self.state, "LISEZ D'ABORD LA LISTE DES MODELES (DERNIERE LIGNE)");
-                    } else {
-                        let pick = models[(crate::script_hook::now_ms_pub() as usize).wrapping_mul(7919) % models.len()].0;
-                        spawn(&self.state, format!("MODELE {:04X}", pick >> 48), pick);
-                    }
-                } else if i == named + 2 && models.is_empty() {
-                    self.job(|s| {
-                        let list = read_models();
-                        let n = list.len();
-                        let mut st = s.lock().unwrap_or_else(|e| e.into_inner());
-                        st.models = list;
-                        st.note = format!("{n} MODELES DE VEHICULES LUS");
-                    });
-                } else if i >= named + 2 {
-                    if let Some(&(key, _)) = models.get(i - named - 2) {
-                        spawn(&self.state, format!("MODELE {:04X}", key >> 48), key);
-                    }
-                }
-                if i == 0 {
-                    self.job(|s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe {
-                            let p = ped();
-                            let v = call(n::GET_VEHICLE_PED_IS_USING, &[p[0], p[1], 0]).unwrap_or_default();
-                            if v[0] == 0 && v[1] == 0 {
-                                note(s, "PAS DANS UN VEHICULE");
-                                return;
-                            }
-                            call(n::SET_VEHICLE_FIXED, &[v[0], v[1]]);
-                        }
-                        note(s, "VEHICULE REPARE");
-                    });
+            Page::Hotkeys => {
+                let k = i as u8 + 1;
+                if self.hotkeys.remove(&k).is_some() {
+                    api::save_setting(&format!("hotkey.{k}"), None);
+                    tell(&self.state, format!("Pavé numérique {k} libéré"), Tone::Info);
                 }
             }
-            Page::Weapons => match i {
-                0 => {
-                    let on = !AMMO.load(Ordering::Relaxed);
-                    AMMO.store(on, Ordering::Relaxed);
-                    self.job(move |s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe {
-                            let p = ped();
-                            call(n::SET_PED_INFINITE_AMMO_CLIP, &[p[0], p[1], u64::from(on)]);
-                        }
-                        note(s, if on { "MUNITIONS INFINIES" } else { "MUNITIONS NORMALES" });
-                    });
-                }
-                1 => self.job(|s| {
-                    // SAFETY: run on a script thread between natives.
-                    let ok = unsafe {
-                        let p = ped();
-                        call(n::REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[p[0], p[1]]).unwrap_or_default()[0] & 0xff != 0
-                    };
-                    note(s, if ok { "ARME RECHARGEE" } else { "RIEN A RECHARGER" });
-                }),
-                _ => {}
-            },
-            Page::World => {
-                if let Some((label, hour)) = TIMES.get(i) {
-                    let (label, hour) = (label.to_string(), *hour);
-                    self.job(move |s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe { call(n::SET_CLOCK_TIME, &[hour, 0, 0, 0]) };
-                        note(s, format!("HEURE: {label}"));
-                    });
-                } else if i == TIMES.len() + WEATHERS.len() {
-                    self.job(|s| {
-                        // SAFETY: run on a script thread between natives.
-                        let next = unsafe {
-                            call(n::SET_RANDOM_WEATHER_TYPE, &[1, 1]);
-                            call(n::GET_NEXT_WEATHER_TYPE, &[]).unwrap_or_default()[0] as u32
-                        };
-                        note(s, format!("METEO ALEATOIRE: TYPE {next:08X}"));
-                    });
-                } else if i == TIMES.len() + WEATHERS.len() + 1 {
-                    let on = !SLOW.load(Ordering::Relaxed);
-                    SLOW.store(on, Ordering::Relaxed);
-                    self.job(move |s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe { call(n::SET_TIME_SCALE, &[u64::from(if on { 0.4f32 } else { 1.0f32 }.to_bits())]) };
-                        note(s, if on { "RALENTI ACTIVE" } else { "VITESSE NORMALE" });
-                    });
-                } else if let Some((label, name)) = WEATHERS.get(i - TIMES.len()) {
-                    let (label, hash) = (label.to_string(), *name);
-                    self.job(move |s| {
-                        // SAFETY: run on a script thread between natives.
-                        unsafe { call(n::SET_WEATHER_TYPE, &[u64::from(hash), 1, 0, 1, u64::from(2.0f32.to_bits()), 0, 0]) };
-                        note(s, format!("METEO: {label}"));
-                    });
+            page => {
+                let mut items = self.items(page);
+                if i < items.len()
+                    && let Some(act) = items.swap_remove(i).act
+                {
+                    act(self);
                 }
             }
-            Page::Money | Page::Missions => {}
+        }
+    }
+
+    fn adjust(&mut self, i: usize, step: i32) {
+        changed();
+        let spot = match self.page {
+            Page::Search | Page::VehicleSearch | Page::Favourites => self.spot(i),
+            Page::Hotkeys => None,
+            page => {
+                let mut items = self.items(page);
+                if i < items.len()
+                    && let Some(step_fn) = items.swap_remove(i).step
+                {
+                    step_fn(self, step);
+                }
+                return;
+            }
+        };
+        if let Some(spot) = spot
+            && let Some(Item { step: Some(step_fn), .. }) = self.item_at(&spot)
+        {
+            step_fn(self, step);
         }
     }
 
     fn back(&mut self) -> bool {
+        changed();
         match self.stack.pop() {
             Some((page, at)) => {
                 self.page = page;
@@ -570,164 +868,269 @@ impl Model for Trainer {
     fn take_cursor(&mut self) -> Option<usize> {
         self.cursor.take()
     }
-}
 
-/// Vehicles known by what the title does with them (their 64-bit model keys, build 1.0.2.1).
-const NAMED_VEHICLES: [(&str, u64); 2] = [("PICK-UP (MISSION BATEAU)", 0x65a4_6d35_b8a9_cfad), ("BATEAU DE PECHE (JASON)", 0x4788_466d_317a_c90c)];
-
-const IS_MODEL_A_VEHICLE: u64 = 0xd21824f5cab09d98;
-const IS_THIS_MODEL_A_TRAIN: u64 = 0x3e120e8b03f73707;
-const IS_THIS_MODEL_A_BOAT: u64 = 0xa48bc4ea86630383;
-
-/// The title's vehicle models: the distinct 64-bit keys of its vehicle table (title RVA
-/// 0xA922F18; entries at offsets from the heap base at RVA 0xAB83EC0, key at +0x28), trains left
-/// out, boats marked. On a script thread (the model natives).
-fn read_models() -> Vec<(u64, bool)> {
-    let Some(nat) = natives() else { return Vec::new() };
-    let mut keys = std::collections::BTreeSet::new();
-    // SAFETY: the title's globals and vehicle table, read as the title reads them.
-    unsafe {
-        let t = ((nat.base + 0xA922F18) as *const usize).read();
-        if t == 0 {
-            return Vec::new();
-        }
-        let count = ((t + 0x14) as *const u32).read() as usize;
-        let offs = ((t + 0x18) as *const usize).read();
-        let heap = ((nat.base + 0xAB83EC0) as *const usize).read();
-        for k in 0..count.min(20000) {
-            let off = ((offs + k * 4) as *const u32).read() as usize;
-            if off != 0 {
-                keys.insert(((heap + off + 0x28) as *const u64).read());
-            }
-        }
-        keys.into_iter()
-            .filter(|&k| call(IS_MODEL_A_VEHICLE, &[k]).is_some_and(|r| r[0] & 0xff != 0))
-            .filter(|&k| !call(IS_THIS_MODEL_A_TRAIN, &[k]).is_some_and(|r| r[0] & 0xff != 0))
-            .map(|k| (k, call(IS_THIS_MODEL_A_BOAT, &[k]).is_some_and(|r| r[0] & 0xff != 0)))
-            .collect()
+    /// [`REV`], and a new one every 250 ms: the pages also show values read from the game and
+    /// switches the ticks change.
+    fn revision(&self) -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let quarter = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 / 250;
+        (REV.load(Ordering::Relaxed) << 24) | (quarter & 0xff_ffff)
     }
-}
 
-/// Makes vehicle `key` 6 m in front of the camera with the title's own asynchronous maker
-/// (VI_CREATE_VEHICLE_ASYNC). Its task type token only resolves in some scripts' type spaces,
-/// so the job waits for a script of such a space (`script_hook::VEHICLE_SPACE_ANY`).
-fn spawn(state: &Arc<Mutex<State>>, label: String, key: u64) {
-    if natives().is_none() {
-        return;
+    fn query(&self) -> Option<String> {
+        matches!(self.page, Page::Search | Page::VehicleSearch).then(|| self.query.clone())
     }
-    note(state, format!("{label}: EN ATTENTE"));
-    let s = state.clone();
-    crate::script_hook::run_in_space(crate::script_hook::VEHICLE_SPACE_ANY, move || {
-        // SAFETY: on a script thread between natives, in a script whose type space has the
-        // vehicle task type.
-        unsafe {
-            let (x, y, z) = position();
-            let h = heading();
-            let (vx, vy) = (x - 6.0 * h.sin(), y + 6.0 * h.cos());
-            let token = crate::script_hook::VEHICLE_SPACE.lock().unwrap_or_else(|e| e.into_inner()).map_or(crate::script_hook::VEHICLE_TOKEN, |(_, t)| t);
-            // The cells the title's own call passes (run r6), the model given as a 64-bit key
-            // (flag byte +0x45 set, +0x46 and +0x47 clear: no lookup in the vehicle table).
-            let cells = [
-                key,
-                0,
-                0,
-                0xffff_ffff_0000_0000,
-                pack(vx, vy),
-                pack(z + 0.5, 0.0),
-                u64::from(h.to_bits()),
-                0xffff_ffff_0001_0000,
-                0x0000_0100_0000_0000,
-                1,
-                0xbf80_0000_0000_0000,
-                0,
-                0,
-                u64::from(token),
-            ];
-            match call(crate::script_hook::ASYNC_VEHICLE, &cells) {
-                Some(_) => note(&s, format!("{label}: CREE")),
-                None => note(&s, format!("{label}: REFUSE PAR LE JEU")),
-            }
-        }
-    });
-}
 
-/// Full health: (health before, after).
-///
-/// # Safety
-/// On a script thread between natives.
-unsafe fn heal() -> (i32, i32) {
-    // SAFETY: as the caller promises.
-    unsafe {
-        let p = ped();
-        let before = call(n::GET_ENTITY_HEALTH, &[p[0], p[1]]).unwrap_or_default()[0] as i32;
-        let max = call(n::GET_ENTITY_MAX_HEALTH, &[p[0], p[1], 0]).unwrap_or_default()[0] as i32;
-        if max > 0 && before < max {
-            call(n::SET_ENTITY_HEALTH, &[p[0], p[1], max as u64, 0, 0, 0, 0]);
-        }
-        call(n::CLEAR_PED_BLOOD_DAMAGE, &[p[0], p[1]]);
-        // The ped's six vitals to their maximum, as the game's own restore-all does.
-        for k in 0..6u64 {
-            if let Some(r) = call(n::VI_GET_PED_VITAL_MAX, &[p[0], p[1], k]) {
-                let m = f32::from_bits(r[0] as u32);
-                if m.is_finite() && m > 0.0 {
-                    call(n::VI_SET_PED_VITAL, &[p[0], p[1], u64::from(m.to_bits()), k]);
-                }
-            }
-        }
-        let after = call(n::GET_ENTITY_HEALTH, &[p[0], p[1]]).unwrap_or_default()[0] as i32;
-        (before, after)
-    }
-}
-
-/// The work done about every 50 ms: god mode, never wanted, noclip.
-fn update_tick() {
-    let any = GOD.load(Ordering::Relaxed) || NOCLIP.load(Ordering::Relaxed) || NEVER_WANTED.load(Ordering::Relaxed);
-    TICK_ON.store(any, Ordering::Relaxed);
-}
-
-fn tick() {
-    // SAFETY: the tick runs on a script thread between natives.
-    unsafe {
-        if GOD.load(Ordering::Relaxed) {
-            let p = ped();
-            call(n::SET_ENTITY_INVINCIBLE, &[p[0], p[1], 1]);
-            heal();
-        }
-        if NEVER_WANTED.load(Ordering::Relaxed) {
-            let p = ped();
-            call(n::CLEAR_PLAYER_WANTED_LEVEL, &[p[0], p[1]]);
+    fn type_char(&mut self, c: char) {
+        changed();
+        if self.query.chars().count() < 32 {
+            self.query.push(c.to_ascii_lowercase());
+            self.find();
+            self.cursor = Some(usize::from(!self.found.is_empty()));
         }
     }
-    if NOCLIP.load(Ordering::Relaxed) && !victory_gpu::modmenu_api::MOD_MENU_OPEN.load(Ordering::Relaxed) {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        // SAFETY: plain queries.
-        let down = |vk: u8| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-        let fwd = f32::from(i8::from(down(b'W') || down(b'Z'))) - f32::from(i8::from(down(b'S')));
-        let side = f32::from(i8::from(down(b'D'))) - f32::from(i8::from(down(b'A') || down(b'Q')));
-        let up = f32::from(i8::from(down(0x20))) - f32::from(i8::from(down(0x11)));
-        let speed = if down(0x10) { 4.0 } else { 1.0 };
-        if fwd == 0.0 && side == 0.0 && up == 0.0 {
+
+    fn erase(&mut self) -> bool {
+        changed();
+        if self.query.pop().is_none() {
+            return false;
+        }
+        self.find();
+        self.cursor = Some(usize::from(!self.found.is_empty()));
+        true
+    }
+
+    fn favourite(&mut self, i: usize) {
+        changed();
+        let Some(spot) = self.spot(i) else { return };
+        let key = format!("fav.{}", spot_key(&spot));
+        if let Some(k) = self.favs.iter().position(|s| *s == spot) {
+            self.favs.remove(k);
+            api::save_setting(&key, None);
+            tell(&self.state, format!("Retiré des favoris : {}", spot.1), Tone::Info);
+        } else {
+            tell(&self.state, format!("Ajouté aux favoris : {}", spot.1), Tone::Ok);
+            self.favs.push(spot);
+            api::save_setting(&key, Some("1".into()));
+        }
+    }
+
+    /// Tab: the search page; on it, a new search (the text typed is cleared).
+    fn search(&mut self) {
+        changed();
+        if self.page == Page::Search {
+            self.query.clear();
+            self.find();
+            self.cursor = Some(0);
+        } else {
+            self.go(Page::Search);
+        }
+    }
+
+    fn bind(&mut self, i: usize, key: u8) {
+        changed();
+        let Some(spot) = self.spot(i) else {
+            warn(&self.state, "Cette ligne ne peut pas avoir de touche rapide");
             return;
+        };
+        api::save_setting(&format!("hotkey.{key}"), Some(spot_key(&spot)));
+        tell(&self.state, format!("Pavé numérique {key} : {}", spot.1), Tone::Ok);
+        self.hotkeys.insert(key, spot);
+    }
+
+    fn hotkey(&mut self, key: u8) {
+        changed();
+        let Some(spot) = self.hotkeys.get(&key).cloned() else { return };
+        // A line that opens a page or types is not run with the menu closed.
+        let (page, stack, cursor) = (self.page, self.stack.clone(), self.cursor);
+        if !self.run_spot(&spot) {
+            warn(&self.state, format!("Touche {key} : « {} » introuvable", spot.1));
         }
-        // SAFETY: as above.
-        unsafe {
-            let p = ped();
-            let (x, y, z) = position();
-            let h = heading();
-            let (fx, fy) = (-h.sin(), h.cos());
-            let (rx, ry) = (fy, -fx);
-            let to = (x + speed * (fwd * fx + side * rx), y + speed * (fwd * fy + side * ry), z + speed * up);
-            call(n::SET_ENTITY_COORDS_NO_OFFSET, &[p[0], p[1], pack(to.0, to.1), pack(to.2, 0.0), 0, 0, 0, 0]);
-        }
+        self.page = page;
+        self.stack = stack;
+        self.cursor = cursor;
     }
 }
 
 /// Sets the menu's content, if the menu is asked for.
 pub fn start() {
-    if !victory_gpu::modmenu_api::wanted() {
+    if !api::wanted() {
         return;
     }
-    let state = Arc::new(Mutex::new(State { note: "F2 FERME LE MENU".into(), saved: None, models: Vec::new() }));
-    set_model(Box::new(Trainer { page: Page::Main, stack: Vec::new(), cursor: None, state }));
-    set_tick(tick);
+    load_bookmarks();
+    let state = Arc::new(Mutex::new(State { note: "F2 ferme le menu · Tab cherche · F favori".into(), ..State::default() }));
+    let mut trainer = Trainer::new(state.clone());
+    trainer.forget_lost_lines();
+    set_model(Box::new(trainer));
+    set_tick(move || pages::tick(&state));
+    update_tick();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn trainer() -> Trainer {
+        api::NO_SAVE.store(true, Ordering::Relaxed);
+        Trainer { page: Page::Main, stack: Vec::new(), cursor: None, state: Arc::default(), query: String::new(), found: Vec::new(), favs: Vec::new(), hotkeys: HashMap::new() }
+    }
+
+    #[test]
+    fn vehicle_names_sorted_and_found() {
+        assert!(vehicle_names::VEHICLE_NAMES.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(vehicle_label(0x1088_0fec_5b24_5c35, 3), "Airgator Airboat 09");
+        assert_eq!(vehicle_label(0x1234, 3), "Modèle 003");
+        let v = vehicles();
+        assert!(v.len() > 250, "{}", v.len());
+        assert!(v.windows(2).all(|w| sort_key(&w[0].name) <= sort_key(&w[1].name)));
+        assert_eq!(sort_key("'85 Dinka Blista"), "dinka blista");
+        let names: HashSet<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names.len(), v.len(), "every shown name is told apart");
+    }
+
+    #[test]
+    fn every_page_has_distinct_labels() {
+        let t = trainer();
+        for p in searched_pages().into_iter().chain([Page::Main]) {
+            let mut seen = HashSet::new();
+            for it in t.items(p) {
+                assert!(seen.insert(it.row.label.clone()), "{p:?}: {} twice", it.row.label);
+            }
+            assert_eq!(Page::from_id(&p.id()), Some(p));
+        }
+    }
+
+    #[test]
+    fn left_and_right_stop_at_the_ends() {
+        assert_eq!(next_choice(0, 6, -1, false), 0);
+        assert_eq!(next_choice(5, 6, 1, false), 5);
+        assert_eq!(next_choice(2, 6, 1, false), 3);
+        assert_eq!(next_choice(5, 6, 1, true), 0);
+        assert_eq!(next_choice(0, 6, -1, true), 5);
+    }
+
+    #[test]
+    fn search_finds_lines_and_vehicles() {
+        let mut t = trainer();
+        t.go(Page::Search);
+        assert_eq!(t.query(), Some(String::new()));
+        for c in "meteo".chars() {
+            t.type_char(c);
+        }
+        let rows = t.rows();
+        assert_eq!(rows[0].kind, Kind::Input);
+        assert_eq!(rows[0].value, "meteo");
+        assert!(rows.len() > 1 && rows[1..].iter().all(|r| api::fold(&r.label).contains("meteo") || api::fold(&r.hint).contains("meteo")), "{:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+        assert!(rows[1].hint.starts_with("Dans : "));
+        // Tab again: a new search, the text cleared.
+        t.search();
+        assert_eq!(t.query(), Some(String::new()));
+        assert_eq!(t.take_cursor(), Some(0));
+        for c in "meteo".chars() {
+            t.type_char(c);
+        }
+        while t.erase() {}
+        assert!(!t.erase());
+        t.back();
+        t.go(Page::VehicleSearch);
+        for c in "banshee".chars() {
+            t.type_char(c);
+        }
+        assert_eq!(t.rows()[1].label, "Bravado Banshee");
+        assert_eq!(t.spot(1).map(|s| s.0), Some(Page::Family(0)));
+    }
+
+    #[test]
+    fn spots_survive_the_settings_file() {
+        for spot in [(Page::Player, "Mode dieu".to_string()), (Page::Family(4), "Hulls Seacab".to_string()), (Page::Teleport, "Avancer de 10 m".to_string())] {
+            assert_eq!(spot_from(&spot_key(&spot)), Some(spot.clone()));
+        }
+        assert_eq!(spot_from("nowhere|x"), None);
+        assert_eq!(parse_bookmark("Plage; -100.5;200;3"), Some(("Plage".into(), -100.5, 200.0, 3.0)));
+        assert_eq!(parse_bookmark("Plage;1;2"), None);
+        assert_eq!(parse_bookmark("Plage; nan; inf; 0"), None, "not a place");
+        assert_eq!(parse_bookmark("Plage; 1; -inf; 0"), None);
+        // Labels with the settings file's own signs read back.
+        for label in ["A = B", "100 %", "a%3Db", "x\ny"] {
+            let spot = (Page::Misc, label.to_string());
+            let key = spot_key(&spot);
+            assert!(!key.contains(['=', '\n']), "{key}");
+            assert_eq!(spot_from(&key), Some(spot));
+        }
+        // Every line of every page, through the settings file.
+        let t = trainer();
+        for page in searched_pages() {
+            for it in t.items_of(page) {
+                let spot = (page, it.row.label);
+                let mut s = api::Settings::default();
+                s.set(&format!("fav.{}", spot_key(&spot)), Some("1".into()));
+                let again = api::Settings::parse(&s.text());
+                let back: Vec<_> = again.with_prefix("fav.").filter_map(|(k, _)| spot_from(k)).collect();
+                assert_eq!(back, vec![spot.clone()], "{spot:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn choices_of_nothing_stay_put() {
+        assert_eq!(next_choice(0, 0, 1, true), 0);
+        assert_eq!(next_choice(3, 0, -1, false), 3);
+    }
+
+    #[test]
+    fn the_revision_changes_with_actions_and_notices() {
+        let mut t = trainer();
+        t.go(Page::Player);
+        let r = t.revision();
+        t.back();
+        assert_ne!(t.revision(), r);
+        let r = t.revision();
+        tell(&t.state, "x", Tone::Info);
+        assert_ne!(t.revision(), r);
+        assert_ne!(t.revision(), api::ALWAYS);
+    }
+
+    /// What reading the biggest pages costs (once per change now, every frame before).
+    #[test]
+    fn the_cost_of_the_biggest_pages() {
+        let mut t = trainer();
+        t.go(Page::Search);
+        let at = std::time::Instant::now();
+        t.type_char('a');
+        let typed = at.elapsed();
+        let at = std::time::Instant::now();
+        let rows = t.rows();
+        let search = at.elapsed();
+        let big = (0..data::FAMILIES.len() as u8).max_by_key(|&f| t.items_of(Page::Family(f)).len()).unwrap_or(0);
+        t.page = Page::Family(big);
+        let at = std::time::Instant::now();
+        let family = t.rows();
+        let fam = at.elapsed();
+        eprintln!("search \"a\": typing {typed:?}, its page ({} lines) {search:?}; family of {} lines {fam:?}", rows.len(), family.len());
+    }
+
+    #[test]
+    fn game_models_get_no_favourite() {
+        let mut t = trainer();
+        t.page = Page::GameModels;
+        assert_eq!(t.spot(0), None);
+    }
+
+    #[test]
+    fn favourites_and_hotkeys_point_at_lines() {
+        let mut t = trainer();
+        t.go(Page::Player);
+        let god = t.rows().iter().position(|r| r.label == "Mode dieu");
+        // Without the game's natives the lines are greyed out: no spot.
+        if let Some(i) = god
+            && !t.rows()[i].disabled
+        {
+            t.favourite(i);
+            assert!(t.rows()[i].fav);
+        }
+        assert_eq!(t.spot(0).is_some(), !t.rows()[0].disabled && t.rows()[0].value != ">");
+        t.page = Page::Favourites;
+        assert!(!t.rows().is_empty());
+    }
 }

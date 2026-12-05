@@ -593,7 +593,7 @@ fn run_ours() {
         let jobs: Vec<Job> = {
             let mut all = JOBS.lock().unwrap_or_else(|e| e.into_inner());
             let (now, later): (Vec<Job>, Vec<Job>) = std::mem::take(&mut *all).into_iter().partition(|(sp, _)| {
-                *sp == 0 || *sp == here || (*sp == VEHICLE_SPACE_ANY && vehicle_space_ok(here))
+                *sp == 0 || *sp == here || (*sp == VEHICLE_SPACE_ANY && vehicle_space_ok(here)) || (*sp == PED_SPACE_ANY && ped_space_ok(here))
             });
             *all = later;
             now
@@ -660,6 +660,89 @@ pub(crate) fn readable(p: usize) -> bool {
     p >= 0x10000 && p < 0x7fff_ffff_0000 && p % 8 == 0
 }
 
+/// Copies `out.len()` bytes from `from` into `out` behind the guard: a place that is not
+/// mapped gives `false` instead of ending the game (and a lazy view is mapped by the layer's
+/// own handlers, which see the fault first).
+///
+/// # Safety
+/// Only reads `from`.
+pub(crate) unsafe fn read_guarded(from: usize, out: &mut [u8]) -> bool {
+    if from < 0x10000 || from.checked_add(out.len()).is_none_or(|end| end > 0x7fff_ffff_0000) {
+        return false;
+    }
+    #[repr(C)]
+    struct Job {
+        from: usize,
+        to: *mut u8,
+        len: usize,
+    }
+    extern "C" fn copy(job: *mut u8) {
+        // SAFETY: the job below; a fault here is the guard's (nothing to drop is held).
+        unsafe {
+            let j = &*(job as *const Job);
+            for k in 0..j.len {
+                j.to.add(k).write(((j.from + k) as *const u8).read_volatile());
+            }
+        }
+    }
+    let mut job = Job { from, to: out.as_mut_ptr(), len: out.len() };
+    // SAFETY: our own function with its job.
+    !unsafe { guarded(copy as *const () as usize, (&raw mut job).cast()) }
+}
+
+/// A `u32` read behind the guard ([`read_guarded`]).
+///
+/// # Safety
+/// Only reads `at`.
+pub(crate) unsafe fn peek_u32(at: usize) -> Option<u32> {
+    let mut b = [0u8; 4];
+    // SAFETY: as the caller promises.
+    unsafe { read_guarded(at, &mut b) }.then(|| u32::from_le_bytes(b))
+}
+
+/// A `u64` read behind the guard ([`read_guarded`]).
+///
+/// # Safety
+/// Only reads `at`.
+pub(crate) unsafe fn peek_u64(at: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    // SAFETY: as the caller promises.
+    unsafe { read_guarded(at, &mut b) }.then(|| u64::from_le_bytes(b))
+}
+
+/// The title's build that the fixed addresses and layouts read here were found in (1.0.2.1:
+/// the time stamp of its PE header).
+pub const KNOWN_BUILD: u32 = 1_794_606_036;
+
+/// Whether the title is the build of [`KNOWN_BUILD`]: what reads fixed places of its image
+/// (the collector's handle function, the vehicle table) or the layout of the arrays some
+/// natives fill runs only then. Looked at once the natives are found.
+pub fn known_build() -> bool {
+    // 0: not looked at yet; 1: the known build; 2: another one.
+    static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match SEEN.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let Some(n) = natives() else { return false };
+            // SAFETY: the image's headers: the DOS header's offset of the PE header, its
+            // signature and its time stamp; only read, behind the guard.
+            let stamp = unsafe {
+                peek_u32(n.base + 0x3c).and_then(|pe| {
+                    let pe = n.base + pe as usize;
+                    if peek_u32(pe) == Some(0x4550) { peek_u32(pe + 8) } else { None }
+                })
+            };
+            let known = stamp == Some(KNOWN_BUILD);
+            if !known {
+                tracing::warn!(?stamp, expected = KNOWN_BUILD, "mod menu: another build of the title; what reads its fixed addresses is turned off");
+            }
+            SEEN.store(if known { 1 } else { 2 }, Ordering::Relaxed);
+            known
+        }
+    }
+}
+
 /// The first return address above `slot` into the image's code outside the natives: the
 /// script machine's call of the handler.
 ///
@@ -703,6 +786,8 @@ extern "C" fn on_lock(ret: usize, rsi: usize, _rbx: usize, slot: usize) {
         watch_enter(n, i, ctx, slot);
         if n.list[i].hash == ASYNC_VEHICLE {
             learn_space(ctx, 13, &VEHICLE_SPACE);
+        } else if n.list[i].hash == ASYNC_PED {
+            learn_space(ctx, 13, &PED_SPACE);
         }
     }
     if !TRACING.load(Ordering::Relaxed) {
@@ -1004,7 +1089,7 @@ pub fn vehicle_space_ok(space: usize) -> bool {
 pub static VEHICLE_SPACE: Mutex<Option<(usize, u32)>> = Mutex::new(None);
 
 /// Notes the running script's type space and the call's token (argument cell `cell`).
-fn learn_space(ctx: usize, cell: usize, into: &Mutex<Option<(usize, u32)>>) {
+fn learn_space(ctx: usize, cell: usize, into: &'static Mutex<Option<(usize, u32)>>) {
     if !readable(ctx) {
         return;
     }
@@ -1019,10 +1104,68 @@ fn learn_space(ctx: usize, cell: usize, into: &Mutex<Option<(usize, u32)>>) {
     if let Some((_, space)) = script_space() {
         let mut v = into.lock().unwrap_or_else(|e| e.into_inner());
         if v.is_none() {
-            tracing::info!(space = format_args!("{space:#x}"), token = format_args!("{token:#x}"), "mod menu: the title created a vehicle; its script space is noted");
+            let what = if std::ptr::eq(into, &PED_SPACE) { "a ped" } else { "a vehicle" };
+            tracing::info!(space = format_args!("{space:#x}"), token = format_args!("{token:#x}"), "mod menu: the title created {what}; its script space is noted");
         }
         *v = Some((space, token));
     }
+}
+
+/// Keeps the object an asynchronous native returned (its `Task`) from the scripts' garbage
+/// collector: a strong handle of the title's own (RVA 0x5171EC0, which the task maker itself
+/// calls; never let go: one small object per creation).
+///
+/// The creating natives (VI_CREATE_PED_ASYNC, VI_CREATE_VEHICLE_ASYNC) take a strong handle on
+/// the task while they queue the request, give it back before they return, and leave the task
+/// to whoever holds the pointer they return: a script keeps it on its stack, which the
+/// collector scans. Called from our code, nothing held it: the collector could free it, and the
+/// creation, when it finished, wrote into freed memory (games ended on worker threads seconds
+/// after a ped was made, 30/11, Fatality-Neo).
+///
+/// # Safety
+/// On a script thread; `obj` is what such a native returned.
+pub unsafe fn pin_object(obj: u64) -> bool {
+    let Some(n) = natives() else { return false };
+    if !readable(obj as usize) || !known_build() {
+        return false;
+    }
+    let at = n.base + 0x5171EC0;
+    // The title's code: `mov rdx, rcx` right after the thread's TLS load.
+    let mut code = [0u8; 3];
+    // SAFETY: only read, behind the guard.
+    let known = unsafe { read_guarded(at + 9, &mut code) } && code == [0x48, 0x89, 0xca];
+    if !known {
+        tracing::warn!("mod menu: the collector's handle function is not the one known; the task is not kept");
+        return false;
+    }
+    // SAFETY: the title's function with the object it takes (in rcx), behind the guard.
+    !unsafe { guarded(at, obj as *mut u8) }
+}
+
+/// VI_CREATE_PED_ASYNC (14 cells: model key, position (2), heading, three flags, one unused,
+/// an 8 + 4 byte block, a flag, a list (0: none), a cancellation token, the task type token).
+pub const ASYNC_PED: u64 = 0x84fac91ed5fe7b56;
+/// The space and token of the title's own VI_CREATE_PED_ASYNC calls, once seen.
+pub static PED_SPACE: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+/// For [`run_in_space`]: a script whose type space can make the ped task: the space the title
+/// made a ped from, or (none seen yet) any space with the vehicle task type, whose `Task`
+/// type is not specific to vehicles.
+pub const PED_SPACE_ANY: usize = 2;
+
+pub fn ped_space_ok(space: usize) -> bool {
+    match *PED_SPACE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((s, _)) => s == space,
+        None => vehicle_space_ok(space),
+    }
+}
+
+/// The task type token to make a ped with: the title's own, else the vehicle task's.
+pub fn ped_token() -> u32 {
+    PED_SPACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(_, t)| t)
+        .unwrap_or_else(|| VEHICLE_SPACE.lock().unwrap_or_else(|e| e.into_inner()).map_or(VEHICLE_TOKEN, |(_, t)| t))
 }
 
 fn write_trace() {
