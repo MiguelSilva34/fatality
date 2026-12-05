@@ -57,6 +57,66 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// Its build went past the library to the driver's compiler
+    /// ([`compile_begins`]): a draw may wait no more ([`waits_compiles`]).
+    compiling: AtomicBool,
+}
+
+/// Whether a draw keeps waiting for a pipeline the driver is compiling: yes
+/// unless `VICTORY_PIPELINE_SKIP_COMPILES=1` (`FATALITY_...`). A load from the
+/// pipeline library takes about 11 ms; a driver compile 580 to 720 ms on
+/// average (an RTX 4090, VIctory-Neo item 60, Kajcsi's PR #52): the frame's
+/// wait rarely got it, and its draws were dropped all the same at the end of
+/// the budget. With the switch, a draw waits through the translation and the
+/// library's load and stops waiting when the compile begins; its draws are
+/// dropped until a worker has made it. Passes over the screen keep their own
+/// wait. Off by default: upstream took it back because the first run from an
+/// empty shader cache lost its indirect light (black shadows).
+fn waits_compiles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::flag("PIPELINE_SKIP_COMPILES").is_none_or(|v| v.trim() != "1"))
+}
+
+thread_local! {
+    /// The pending pipeline this thread is building ([`Pending::make_with`]).
+    static BUILDING: std::cell::Cell<*const Pending> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Clears [`BUILDING`] when a build ends, a panicking one too.
+struct Building;
+
+impl Building {
+    fn begin(p: &Pending) -> Building {
+        BUILDING.with(|b| b.set(p));
+        Building
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.with(|b| b.set(std::ptr::null()));
+    }
+}
+
+/// The library did not have the pipeline this thread is building, and the
+/// driver compiles it now: draws waiting for it are woken
+/// ([`waits_compiles`]).
+pub(super) fn compile_begins() {
+    if waits_compiles() {
+        return;
+    }
+    let p = BUILDING.with(|b| b.get());
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: set by `make_with` on this thread for the time of its build,
+    // which is under way: the pending pipeline it borrows is alive.
+    let p = unsafe { &*p };
+    if !p.compiling.swap(true, Ordering::SeqCst) {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -347,6 +407,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             urgent: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            compiling: AtomicBool::new(false),
             made: OnceLock::new(),
             key,
             used: AtomicBool::new(false),
@@ -371,6 +432,7 @@ impl Pending {
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         self.made.get_or_init(|| {
+            let _building = Building::begin(self);
             // A failed translation must complete this queue entry and wake its waiters:
             // a panic left `made` empty for ever and the worker thread gone with it.
             match catch_unwind(AssertUnwindSafe(build)) {
@@ -685,6 +747,11 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    // A draw does not wait for the driver's compile ([`waits_compiles`]).
+    let until_compile = !screen && !waits_compiles();
+    if until_compile && p.compiling.load(Ordering::SeqCst) {
+        return;
+    }
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
@@ -714,6 +781,11 @@ fn wait(p: &Pending, frame: u64) {
     let result = loop {
         if let Some(result) = p.made.get() {
             break Some(result);
+        }
+        // (`compile_begins` sets it, then wakes the waiters under the lock
+        // held here.)
+        if until_compile && p.compiling.load(Ordering::SeqCst) {
+            break None;
         }
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {

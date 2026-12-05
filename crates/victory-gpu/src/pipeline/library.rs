@@ -594,6 +594,8 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        // Draws waiting for it may stop waiting (`make::compile_begins`).
+        super::make::compile_begins();
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -619,7 +621,9 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside any lock: compiles take up to seconds. Draws waiting
+    // for it may stop waiting (`make::compile_begins`).
+    super::make::compile_begins();
     let pso = {
         let _call = call("make", name);
         create()?

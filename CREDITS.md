@@ -26,7 +26,8 @@ sont gardées telles quelles.
   `f48eeac5`, `3df6bc9a`) ; par la branche de fusion amont de Neo, les programmes d'atlas de
   lumières des particules laissés hors du pliage wave64 (item 58, `38c1d10a`, par nyxctura)
   et les jointures de masques de lanes lues dans les programmes pliés (item 59, `b8f365ad`,
-  par Peter Großmann).
+  par Peter Großmann) ; en option, les draws qui n'attendent plus une compilation du pilote
+  (item 60, PR #52, `93e71af5`, par Kajcsi).
 - **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)**
   (GPL-3.0, par thatblend) : présentations à rythme régulier ; par Stas Darevskiy, les rayons
   d'ombre sans structures comptés occlus, plus de grille de points blancs dans l'ombre
