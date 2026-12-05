@@ -391,9 +391,14 @@ impl Pending {
     ) -> Pending {
         let key = recipe_key(&shaders, graphics.as_deref());
         let scene_input = scene_input(&shaders);
+        // The title's decoration bakes (skin, tattoos, clothes of a ped, faces
+        // among them) draw once for what they make: dropped for want of their
+        // pipeline, the ped keeps the wrong texture. They wait as passes over
+        // the screen do ([`screen_budget`]), not the frame's 30 ms.
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input;
+            || scene_input
+            || (bakes_wait() && shaders.iter().any(|s| crate::draw::bake_shader(s)));
         let left_out = left_out(&shaders, dead_rt);
         let once = runs_once(&shaders);
         Pending {
@@ -544,6 +549,13 @@ fn wait_budget() -> Duration {
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
+}
+
+/// Whether the decoration bakes' pipelines wait as passes over the screen
+/// (`VICTORY_BAKE_WAIT=0`: as other draws, as before).
+fn bakes_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::flag("BAKE_WAIT").is_none_or(|v| v.trim() != "0"))
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,

@@ -101,7 +101,9 @@ $settings = [ordered]@{
     VICTORY_PIPELINE_BOOK = '1'
     # Pipelines the library cannot hold are made again every start: 12 makers at normal priority and no slow limit
     # finish them before the world (38-46 s, not 170 s). Intro cutscene 18.5 -> 26-27 FPS, no half-second stalls.
-    # The wait stays at 500 ms: at 50 ms a pass a face needs is dropped. On a PC of 32 GB or less the memory
+    # A draw waits at most 30 ms a frame for its pipeline (FATALITY_PIPELINE_WAIT_MS, 500 before); the passes a
+    # face needs wait longer: the blend-shape map is made at its dispatch and the decoration bakes wait as passes
+    # over the screen do (FATALITY_BAKE_WAIT=0: as other draws). On a PC of 32 GB or less the memory
     # profile gives 4 or 2 makers instead: 12 at once took a 32 GB PC with a page file under 10 GB to the end of
     # its commit during the world's load (docs/windows-memory.md).
     VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0'

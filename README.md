@@ -169,6 +169,9 @@ Almost all the long hitches (frames over 100 ms) are gone.
 
 - **First launch is long:** the game's shaders are translated for your GPU. Press **F1** →
   **PRELOAD SHADERS** to prepare them all at once; later runs reuse the cache.
+  Until then, a draw whose shader is not ready waits at most 30 ms a frame and is drawn a frame
+  later (no half-second freezes); the passes faces and skins need wait longer.
+  `FATALITY_PIPELINE_WAIT_MS=500` brings back the old wait.
 - **Free roam starts behind a black screen** for about 1 min 40 s, with the sound muted, while
   the intro is skipped in the background.
 - Some textures arrive late (orange walls or flat faces for a few seconds).
