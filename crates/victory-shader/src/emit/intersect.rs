@@ -68,18 +68,29 @@ pub(in crate::emit) fn note_program(container: &[u8]) {
 /// with [`bvh_miss`] or [`no_hit`] every ray it traces counts as unshadowed.
 /// It traces one ray in a block of pixels at a jittered place, and in shade
 /// each of them came out lit: after the title's filter, a regular grid of
-/// white dots on walls, skin and clothes in the shade. `VICTORY_SHADOW_RAYS_LIT=1`:
-/// as before, its rays miss too.
+/// white dots on walls, skin and clothes in the shade. Answered occluded only
+/// with `VICTORY_SHADOW_RAYS_OCCLUDED=1` ([`OCCLUDED_BY_DEFAULT`]).
 ///
 /// Ported from SandBar (Stas Darevskiy, 1c97379bf, PR #3874, GPL-3).
 pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    !shadow_rays_lit() && shadow_program(container)
+}
+
+/// Whether `container` is one of the title's shadow-ray programs, by name
+/// ([`occlusion_program`]).
+pub(in crate::emit) fn shadow_program(container: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_RaytraceShadows";
-    !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
+    container.windows(NAME.len()).any(|w| w == NAME)
 }
 
 /// Whether shadow rays are answered as occluded while the structures are not
-/// built, when no switch says ([`occlusion_program`]).
-const OCCLUDED_BY_DEFAULT: bool = true;
+/// built, when no switch says ([`occlusion_program`]). Off (review of
+/// 2026-12-05, A/B in free roam by day): every ray of such a program then
+/// ends in shade, the contact areas too, and the title's filter left black
+/// speckles where the light reaches (a band across the side of a van, rings
+/// under a car, the foot of walls) that the old rays do not draw. The grid
+/// of white dots in the shade they end comes back in exchange, fainter.
+const OCCLUDED_BY_DEFAULT: bool = false;
 
 /// Shadow rays miss every node as other rays do while the structures are not
 /// built ([`occlusion_program`]): `VICTORY_SHADOW_RAYS_OCCLUDED=0`, as the

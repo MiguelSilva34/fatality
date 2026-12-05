@@ -853,10 +853,10 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
 /// tracers (reflections, probes, the collision rays). (SandBar 1c97379bf.)
 #[test]
 fn shadow_ray_programs_are_told_by_name() {
-    use super::lower::intersect::occlusion_program;
-    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
-    assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
-    assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
-    assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
-    assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+    use super::lower::intersect::shadow_program;
+    assert!(shadow_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!shadow_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(!shadow_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!shadow_program(b"..CS_CollisionRaytraced.."));
+    assert!(!shadow_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
 }

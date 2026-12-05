@@ -175,6 +175,9 @@ Almost all the long hitches (frames over 100 ms) are gone.
 - **Free roam starts behind a black screen** for about 1 min 40 s, with the sound muted, while
   the intro is skipped in the background.
 - Some textures arrive late (orange walls or flat faces for a few seconds).
+- A faint grid of light dots can show in some shade. `FATALITY_SHADOW_RAYS_OCCLUDED=1` removes
+  it but leaves black speckles where the light reaches, so it is off by default (`=0`, like
+  every other switch, turns it off; the upstream name `FATALITY_SHADOW_RAYS_LIT=1` does too).
 - Frame rate can dip when the camera turns quickly in dense areas.
 - Steering in cars feels weak (under investigation).
 - **PCs with 16 GB of RAM** can still run out of memory in long sessions or in dense areas:
