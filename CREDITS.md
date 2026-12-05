@@ -28,7 +28,9 @@ sont gardées telles quelles.
   et les jointures de masques de lanes lues dans les programmes pliés (item 59, `b8f365ad`,
   par Peter Großmann).
 - **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)**
-  (GPL-3.0, par thatblend) : présentations à rythme régulier.
+  (GPL-3.0, par thatblend) : présentations à rythme régulier ; par Stas Darevskiy, les rayons
+  d'ombre sans structures comptés occlus, plus de grille de points blancs dans l'ombre
+  (`1c97379bf`, PR #3874).
 - **[ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)** : l'import des
   sauvegardes de la version PS5 (via Neo).
 - **[modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi)** : la NativeDB
