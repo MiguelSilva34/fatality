@@ -1,5 +1,5 @@
 //! Host textures the host renders to or writes start as zeros
-//! (`VICTORY_ZERO_TARGETS`, or `FATALITY_ZERO_TARGETS`: on unless `=0`).
+//! (`VICTORY_ZERO_TARGETS=1`, or `FATALITY_ZERO_TARGETS=1`; off by default).
 //! Fatality's own fix of the old tree (8d45ecb), brought over.
 //!
 //! A title texture the host renders to or writes (target or unordered
@@ -25,6 +25,15 @@
 //! zeros were recorded, gets them at the next one; one the title aliases
 //! with another placed in the same memory still gets the other's contents
 //! through `alias copy` after its zeros.
+//!
+//! Off by default (review of 2026-12-05): the zeros run at the start of the
+//! submission after the one being prepared when the texture was made, with
+//! the state it was made in. A texture a list of the earlier submission had
+//! already drawn into, or had moved to another state, would be cleared or
+//! given a wrong state there; the zeros are not recorded with the
+//! texture's creation, which would make them safe. The buffer of zeros is
+//! given back when the PC memory shared with the card is high and at an
+//! emergency release ([`let_go`]).
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -33,10 +42,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Whether the switch is on (unless `VICTORY_ZERO_TARGETS=0`).
+/// Whether the switch is on (`VICTORY_ZERO_TARGETS=1`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::flag("ZERO_TARGETS").is_none_or(|v| v.trim() != "0"))
+    *ON.get_or_init(|| crate::flag("ZERO_TARGETS").is_some_and(|v| v.trim() == "1"))
+}
+
+/// The buffer of zeros given back (kept until the submissions that read it
+/// have finished, [`crate::host::retire`]); made again at the next need.
+pub(crate) fn let_go() {
+    if let Some((old, _)) = ZEROS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire(old);
+    }
 }
 
 /// The largest texture zeroed (bytes of its copyable footprints): one
@@ -99,6 +116,11 @@ pub(crate) fn take(device: &ID3D12Device) -> Option<ID3D12CommandList> {
         );
     }
     crate::host::retire((allocator, list, textures, zeros));
+    // Not kept while the PC memory shared with the card is high: up to
+    // 256 MB of it ([`MOST`]).
+    if crate::residency::shared_level() >= 1 {
+        let_go();
+    }
     Some(run)
 }
 

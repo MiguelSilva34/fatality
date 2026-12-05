@@ -2941,6 +2941,7 @@ fn emergency_release(why: &str) {
     trim_spare_uploads();
     trim_spare_chunks();
     let snapshots = crate::shadow::drop_snapshot_pool();
+    crate::fresh::let_go();
     crate::residency::collect_allocator();
     let after = crate::residency::commit_left().unwrap_or(0);
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
