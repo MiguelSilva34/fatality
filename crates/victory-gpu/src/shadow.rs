@@ -6051,6 +6051,9 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    // Not while [`loose`] makes a window outside the table's lock: one placed
+    // over this memory would be put in the table after it was let go.
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
@@ -6519,6 +6522,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Held while [`loose`] makes a window: one made at a time, outside [`LOOSE`]'s lock.
+static MAKING: Mutex<()> = Mutex::new(());
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
@@ -6539,38 +6545,59 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // Which window serves the ask, by what the table holds: a look only.
+    let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> (u64, u64) {
+        if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+        } else if any && fine() && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    // The window is there already (nearly always): readers share the lock,
+    // whatever the ask. (Taken for writing, every root view's ask with
+    // `VICTORY_WINDOW_TAILS` and every sized ask on a fine grid queued the
+    // recording threads behind each other; SandBar d0132b24e: waits at
+    // `loose` 66.5 -> 5 ms a frame with the camera turning.)
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = map.get(&pick(&map)) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
+    // A new window is made one at a time ([`MAKING`]) but outside the
+    // table's lock: asks for windows that are there go on meanwhile.
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, len) = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let key = pick(&map);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        key
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
+    let shadow = made_loose(start, len)?;
+    // Under the lock, with the handing out: see `let_go_idle`.
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// A new window over title memory `start..start + len` ([`loose`]).
+fn made_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -6580,10 +6607,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -6621,8 +6645,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         carded(&shadow);
     }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
     Some(shadow)
 }
 

@@ -33,7 +33,9 @@ sont gardées telles quelles.
   (`1c97379bf`, PR #3874) ; par dheerajc8073, l'air diffusé près de l'œil borné par la
   lumière vue dans cette direction, plus de voile laiteux dans les pièces sombres
   (`23e8243c3`, #1395) ; par CristianCiubancan, l'exposition de DLSS mesurée sur la scène quand
-  le jeu n'en donne pas, moins de franges colorées la nuit (`a6c2dc348`, #2117).
+  le jeu n'en donne pas, moins de franges colorées la nuit (`a6c2dc348`, #2117) ; par
+  SandBar-developer, moins d'attente aux verrous des threads d'enregistrement (table des
+  fenêtres lue sous verrou partagé, emplacements dynamiques pris par paquets, `d0132b24e`).
 - **[ToLIManl/VIctory-Hydra](https://github.com/ToLIManl/VIctory-Hydra)** et
   **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (GPL-3.0) : l'idée d'une
   attente des pipelines courte par image (Hydra `207130a47`, 30 ms ; ReVIctory 5 ms).
