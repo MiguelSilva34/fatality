@@ -24,7 +24,9 @@ sont gardées telles quelles.
   `e48222a2`) ; le commit demandé au départ, les fenêtres titre en mémoire carte sur un PC de
   16 Go et les réglages d'un PC de 16 Go avec une carte de 8 Go (commits `2f65736d`,
   `f48eeac5`, `3df6bc9a`) ; par la branche de fusion amont de Neo, les programmes d'atlas de
-  lumières des particules laissés hors du pliage wave64 (item 58, `38c1d10a`, par nyxctura).
+  lumières des particules laissés hors du pliage wave64 (item 58, `38c1d10a`, par nyxctura)
+  et les jointures de masques de lanes lues dans les programmes pliés (item 59, `b8f365ad`,
+  par Peter Großmann).
 - **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)**
   (GPL-3.0, par thatblend) : présentations à rythme régulier.
 - **[ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)** : l'import des
